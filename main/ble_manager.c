@@ -29,7 +29,7 @@
 #include "esp_ota_service_source_ble.h"
 #include "esp_ota_service_target.h"
 #include "esp_ota_service_target_app.h"
-#include "esp_ota_service_checker.h"
+#include "esp_ota_service_checker.h" // <--- 修复了这里的星号
 #include "esp_ota_service_checker_app.h"
 
 static const char *TAG = "ble_mgr";
@@ -56,7 +56,6 @@ static const ble_uuid16_t g_switch_chr_uuid = BLE_UUID16_INIT(0xFF21);
 static uint16_t g_noti_val_handle = 0;
 static uint16_t g_conn_handle     = BLE_HS_CONN_HANDLE_NONE;
 
-/* 异步配网队列 */
 typedef struct {
     char ssid[33];
     char pass[65];
@@ -72,13 +71,9 @@ static ble_provision_cb_t    g_prov_cb = NULL;
 static const ble_status_provider_t *g_status = NULL;
 static uint32_t g_hello_cnt = 0;
 
-/* ---- 前置声明 ---- */
 static int gap_event_cb(struct ble_gap_event *event, void *arg);
 static void start_advertising(void);
 
-/* ============================================================
- *  异步配网任务（防止阻塞 BLE 协议栈）
- * ============================================================ */
 static void prov_task(void *arg)
 {
     prov_data_t data;
@@ -99,7 +94,6 @@ static void try_emit_provision(void)
         strncpy(data.ssid, g_ssid, sizeof(data.ssid) - 1);
         strncpy(data.pass, g_pass, sizeof(data.pass) - 1);
         
-        // 发送后立刻清空标志，防止第二次配网带上旧数据
         g_have_ssid = false;
         g_have_pass = false;
         g_ssid[0] = '\0';
@@ -109,9 +103,6 @@ static void try_emit_provision(void)
     }
 }
 
-/* ============================================================
- *  切换到另一个 OTA 分区
- * ============================================================ */
 static void switch_to_previous_partition(void)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -145,9 +136,6 @@ static void switch_to_previous_partition(void)
     esp_restart();
 }
 
-/* ============================================================
- *  GATT 读写回调
- * ============================================================ */
 static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -216,67 +204,36 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 }
 
 static const struct ble_gatt_svc_def g_gatt_svcs[] = {
-    /* 0xFF00 配网 */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_svc_uuid.u,
         .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid      = &g_ssid_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags     = BLE_GATT_CHR_F_WRITE,
-            },
-            {
-                .uuid      = &g_pass_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags     = BLE_GATT_CHR_F_WRITE,
-            },
-            {
-                .uuid       = &g_noti_uuid.u,
-                .access_cb  = gatt_access_cb,
-                .flags      = BLE_GATT_CHR_F_NOTIFY,
-                .val_handle = &g_noti_val_handle,
-            },
+            { .uuid = &g_ssid_uuid.u, .access_cb = gatt_access_cb, .flags = BLE_GATT_CHR_F_WRITE },
+            { .uuid = &g_pass_uuid.u, .access_cb = gatt_access_cb, .flags = BLE_GATT_CHR_F_WRITE },
+            { .uuid = &g_noti_uuid.u, .access_cb = gatt_access_cb, .flags = BLE_GATT_CHR_F_NOTIFY, .val_handle = &g_noti_val_handle },
             { 0 }
         },
     },
-    /* 0xFF10 状态 */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_status_svc_uuid.u,
         .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid      = &g_status_conn_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags     = BLE_GATT_CHR_F_READ,
-            },
-            {
-                .uuid      = &g_status_ip_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags     = BLE_GATT_CHR_F_READ,
-            },
+            { .uuid = &g_status_conn_uuid.u, .access_cb = gatt_access_cb, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = &g_status_ip_uuid.u, .access_cb = gatt_access_cb, .flags = BLE_GATT_CHR_F_READ },
             { 0 }
         },
     },
-    /* 0xFF20 切换分区 */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_switch_svc_uuid.u,
         .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid      = &g_switch_chr_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags     = BLE_GATT_CHR_F_WRITE,
-            },
+            { .uuid = &g_switch_chr_uuid.u, .access_cb = gatt_access_cb, .flags = BLE_GATT_CHR_F_WRITE },
             { 0 }
         },
     },
     { 0 }
 };
 
-/* ============================================================
- *  广播 / GAP
- * ============================================================ */
 static void start_advertising(void)
 {
     struct ble_hs_adv_fields fields = {0};
@@ -340,9 +297,6 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
-/* ============================================================
- *  NimBLE 回调 / 任务
- * ============================================================ */
 static void on_sync(void)
 {
     if (ble_hs_util_ensure_addr(0) != 0) {
@@ -391,9 +345,6 @@ static void host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
-/* ============================================================
- *  BLE OTA（esp_ota_service v0.5.x）
- * ============================================================ */
 static void ble_ota_event_handler(const adf_event_t *event, void *ctx)
 {
     (void)ctx;
@@ -402,14 +353,12 @@ static void ble_ota_event_handler(const adf_event_t *event, void *ctx)
     esp_ota_service_event_t *evt = (esp_ota_service_event_t *)event->payload;
     if (evt->id != ESP_OTA_SERVICE_EVT_SESSION_END) return;
 
-    if (evt->session_end.failed_count == 0 &&
-        evt->session_end.success_count > 0) {
+    if (evt->session_end.failed_count == 0 && evt->session_end.success_count > 0) {
         ESP_LOGI(TAG, "BLE OTA 成功，1 秒后重启");
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_restart();
     } else {
-        ESP_LOGE(TAG, "BLE OTA 失败（failed=%d）",
-                 evt->session_end.failed_count);
+        ESP_LOGE(TAG, "BLE OTA 失败（failed=%d）", evt->session_end.failed_count);
     }
 }
 
@@ -475,9 +424,6 @@ static void ble_ota_init(void)
     ESP_LOGI(TAG, "BLE OTA 服务已成功启动并注册 GATT！");
 }
 
-/* ============================================================
- *  对外 API
- * ============================================================ */
 esp_err_t ble_manager_init(ble_provision_cb_t cb,
                            const ble_status_provider_t *status_provider)
 {
@@ -485,7 +431,6 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
     g_prov_cb = cb;
     g_status  = status_provider;
 
-    /* 创建配网数据队列和异步处理任务 */
     if (!g_prov_queue) {
         g_prov_queue = xQueueCreate(2, sizeof(prov_data_t));
         if (g_prov_queue) {
@@ -505,19 +450,15 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
-    // 1. 注册自定义 GATT 服务
     if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
     if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
-    // 2. 注册 OTA 服务（必须在 NimBLE 任务启动前调用）
     ble_ota_init();
 
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
     
-    // 3. 启动 NimBLE 任务
     nimble_port_freertos_init(host_task);
 
-    // 4. 启动周期通知任务
     if (xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }

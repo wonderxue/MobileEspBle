@@ -24,6 +24,7 @@
         button:hover { background: #4338ca; }
         button:disabled { background: #a5b4fc; cursor: not-allowed; }
         button.sec { background: #f3f4f6; color: #374151; }
+        button.sec:hover:not(:disabled) { background: #e5e7eb; }
         .bar { height: 8px; background: #e5e7eb; border-radius: 99px; overflow: hidden; margin: .9rem 0 .4rem; display: none; }
         .bar > div { height: 100%; width: 0; background: linear-gradient(90deg, #6366f1, #8b5cf6); transition: width .2s; }
         .msg { font-size: .82rem; color: #6b7280; min-height: 1.1em; margin-top: .4rem; }
@@ -57,9 +58,12 @@
             <div class="card">
                 <h3>🌐 从 GitHub 选择版本</h3>
                 <label>选择版本</label>
-                <select id="verSel"><option value="">加载中…</option></select>
-                <label>固件下载链接 (可手动修改)</label>
-                <input type="text" id="url" placeholder="https://...">
+                <select id="verSel"><option value="">正在从 GitHub 拉取列表(较慢，请稍候)...</option></select>
+                
+                <label>固件下载链接 (可手动输入或粘贴)</label>
+                <!-- 增加 oninput 监听：只要输入框有内容，就点亮“确认升级”按钮 -->
+                <input type="text" id="url" placeholder="https://..." oninput="checkUrlInput()">
+                
                 <button id="checkBtn" onclick="checkUpdate()">检查最新</button>
                 <button class="sec" id="upBtn" onclick="otaFromUrl()" disabled>确认升级</button>
                 <div class="bar" id="bar1"><div id="prog1"></div></div>
@@ -109,7 +113,11 @@
             }
         }
 
+        // 解决 "vv1.0.4" 的显示问题
         fetch('/info').then(r => r.text()).then(t => {
+            if(t.startsWith('esp32s3_ble_ota v')) {
+                t = t.replace('esp32s3_ble_ota v', 'esp32s3_ble_ota ');
+            }
             document.getElementById('v').textContent = t;
             loadVersions();
         }).catch(e => {
@@ -141,23 +149,34 @@
             var v = this.value;
             if(!v) return;
             document.getElementById('url').value = v;
-            document.getElementById('upBtn').disabled = false;
+            checkUrlInput(); // 触发按钮点亮
             var m = document.getElementById('msg');
             m.textContent = '已选择版本';
             m.className = 'msg ok';
         };
 
+        // 监听输入框，只要不为空就点亮按钮
+        function checkUrlInput() {
+            var url = document.getElementById('url').value.trim();
+            var btn = document.getElementById('upBtn');
+            if(url.length > 5) {
+                btn.disabled = false;
+            } else {
+                btn.disabled = true;
+            }
+        }
+
         function checkUpdate() {
             var btn = document.getElementById('checkBtn'), msg = document.getElementById('msg');
             btn.disabled = true;
-            msg.textContent = '正在获取 README…';
+            msg.textContent = '正在通过代理获取 README…(可能需要几秒)';
             msg.className = 'msg';
             fetch('/check-update').then(r => r.json()).then(j => {
                 if(j.ok) {
                     document.getElementById('url').value = j.url;
+                    checkUrlInput(); // 触发按钮点亮
                     msg.textContent = '已获取最新链接';
                     msg.className = 'msg ok';
-                    document.getElementById('upBtn').disabled = false;
                 } else {
                     msg.textContent = '获取失败：' + (j.error || '未知');
                     msg.className = 'msg err';
@@ -177,7 +196,7 @@
                 prog = document.getElementById('prog1'), msg = document.getElementById('msg');
             btn.disabled = true;
             bar.style.display = 'block';
-            msg.textContent = '正在请求下载，请切换至“串口日志监控”查看进度...';
+            msg.textContent = '正在请求下载，请点击左侧【串口日志监控】查看实时进度...';
             msg.className = 'msg';
             
             var x = new XMLHttpRequest();
