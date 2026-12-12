@@ -106,7 +106,11 @@ jobs:
             echo "手动 tag: $NAME"
           else
             git fetch --tags --force
-            LATEST=$(git tag -l 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            LATEST=$(git tag -l 'v[0-9]*' \
+                     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                     | sort -V \
+                     | tail -1) || LATEST=""
+
             if [ -z "$LATEST" ]; then
               NAME="v1.0.0"
             else
