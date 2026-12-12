@@ -19,7 +19,7 @@
 
 static const char *TAG = "ble_mgr";
 
-#define BLE_DEVICE_NAME     "ESP32S3_OTA"
+#define BLE_DEVICE_NAME      "ESP32S3_OTA"
 #define BLE_NOTIFY_PERIOD_MS 5000
 
 /* ---- UUID ---- */
@@ -103,19 +103,19 @@ static const struct ble_gatt_svc_def g_gatt_svcs[] = {
         .uuid = &g_svc_uuid.u,
         .characteristics = (struct ble_gatt_chr_def[]) {
             {
-                .uuid     = &g_ssid_uuid.u,
+                .uuid      = &g_ssid_uuid.u,
                 .access_cb = gatt_access_cb,
-                .flags    = BLE_GATT_CHR_F_WRITE,
+                .flags     = BLE_GATT_CHR_F_WRITE,
             },
             {
-                .uuid     = &g_pass_uuid.u,
+                .uuid      = &g_pass_uuid.u,
                 .access_cb = gatt_access_cb,
-                .flags    = BLE_GATT_CHR_F_WRITE,
+                .flags     = BLE_GATT_CHR_F_WRITE,
             },
             {
-                .uuid     = &g_noti_uuid.u,
-                .access_cb = gatt_access_cb,
-                .flags    = BLE_GATT_CHR_F_NOTIFY,
+                .uuid       = &g_noti_uuid.u,
+                .access_cb  = gatt_access_cb,
+                .flags      = BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &g_noti_val_handle,
             },
             { 0 }
@@ -146,7 +146,7 @@ static void start_advertising(void)
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
 
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                           &adv_params, NULL, NULL);
+                           &adv_params, gap_event_cb, NULL);   // ← 关键：传入回调
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "adv_start: %d", rc);
     } else {
@@ -154,6 +154,7 @@ static void start_advertising(void)
     }
 }
 
+/* ---- 完整的 GAP 事件回调 ---- */
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
@@ -170,4 +171,133 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         }
         break;
 
-    case BLE_G
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "BLE 已断开, reason=%d", event->disconnect.reason);
+        g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        start_advertising();
+        break;
+
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        start_advertising();
+        break;
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        ESP_LOGI(TAG, "订阅变更: attr=%d notify=%d",
+                 event->subscribe.attr_handle, event->subscribe.cur_notify);
+        break;
+
+    case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "MTU 更新: %d", event->mtu.value);
+        break;
+
+    default:
+        break;
+    }
+    return 0;
+}
+
+/* ============================================================
+ *  NimBLE 同步 / 复位
+ * ============================================================ */
+static void on_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ensure_addr: %d", rc);
+    }
+    start_advertising();
+}
+
+static void on_reset(int reason)
+{
+    ESP_LOGW(TAG, "BLE host reset, reason=%d", reason);
+}
+
+/* ============================================================
+ *  周期 notify 任务
+ * ============================================================ */
+static void notify_task(void *arg)
+{
+    (void)arg;
+    const char *msg = "hello world";
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(BLE_NOTIFY_PERIOD_MS));
+
+        if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+            g_noti_val_handle == 0) {
+            continue;
+        }
+
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(msg, strlen(msg));
+        if (!om) {
+            ESP_LOGW(TAG, "mbuf 分配失败");
+            continue;
+        }
+
+        int rc = ble_gatts_notify_custom(g_conn_handle, g_noti_val_handle, om);
+        if (rc == 0) {
+            ESP_LOGI(TAG, "notify 已发送: %s", msg);
+        } else {
+            ESP_LOGW(TAG, "notify 失败: %d", rc);
+        }
+    }
+}
+
+/* ============================================================
+ *  NimBLE host 任务
+ * ============================================================ */
+static void host_task(void *param)
+{
+    (void)param;
+    ESP_LOGI(TAG, "NimBLE host 任务启动");
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+/* ============================================================
+ *  对外 API
+ * ============================================================ */
+esp_err_t ble_manager_init(ble_provision_cb_t cb)
+{
+    if (!cb) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    g_prov_cb = cb;
+
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    ble_hs_cfg.sync_cb  = on_sync;
+    ble_hs_cfg.reset_cb = on_reset;
+
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+
+    int rc = ble_gatts_count_cfg(g_gatt_svcs);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "count_cfg: %d", rc);
+        return ESP_FAIL;
+    }
+    rc = ble_gatts_add_svcs(g_gatt_svcs);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "add_svcs: %d", rc);
+        return ESP_FAIL;
+    }
+
+    ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
+
+    nimble_port_freertos_init(host_task);
+
+    BaseType_t ok = xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "创建 notify 任务失败");
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "BLE 已初始化，设备名=%s", BLE_DEVICE_NAME);
+    return ESP_OK;
+}
