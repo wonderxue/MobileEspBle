@@ -15,4 +15,6 @@ ESP32-S3 蓝牙配网 + WiFi OTA + BLE OTA 工程。
 
 <!-- OTA_FW_URL -->
 
+**最新固件：** [esp32s3_ble_ota.bin](https://github.com/wonderxue/MobileEspBle/releases/latest/download/esp32s3_ble_ota.bin)
+
 （首次推送后，GitHub Actions 会自动把最新固件链接写到这里）
