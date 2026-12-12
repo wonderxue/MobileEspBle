@@ -1,0 +1,137 @@
+name: Update OTA Metadata
+
+on:
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-meta
+  cancel-in-progress: false
+
+jobs:
+  update-meta:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update README latest link
+        shell: bash
+        env:
+          FW_URL: https://github.com/${{ github.repository }}/releases/latest/download/esp32s3_ble_ota.bin
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          fw_url = os.environ["FW_URL"]
+          start  = "<!-- OTA_FW_URL_START -->"
+          end    = "<!-- OTA_FW_URL_END -->"
+          old    = "<!-- OTA_FW_URL -->"
+
+          readme = pathlib.Path("README.md")
+          if not readme.exists():
+              readme.write_text(
+                  f"# Project\n\n## 📦 最新 OTA 固件\n\n{start}\n{end}\n",
+                  encoding="utf-8"
+              )
+
+          text = readme.read_text(encoding="utf-8")
+
+          # 迁移清理旧格式
+          text = re.sub(re.escape(old) + r"\n*(?:\*\*最新固件：\*\*[^\n]*\n?)*", "", text)
+          text = re.sub(r"\n{3,}", "\n\n", text)
+
+          new_block = (
+              f"{start}\n\n"
+              f"**最新固件：** [esp32s3_ble_ota.bin]({fw_url})\n\n"
+              f"{end}"
+          )
+
+          if start in text and end in text:
+              text = re.sub(
+                  re.escape(start) + r".*?" + re.escape(end),
+                  new_block, text, count=1, flags=re.DOTALL
+              )
+          else:
+              if not text.endswith("\n"):
+                  text += "\n"
+              text += "\n## 📦 最新 OTA 固件\n\n" + new_block + "\n"
+
+          readme.write_text(text, encoding="utf-8")
+          print("README 已更新")
+          PY
+
+      - name: Generate versions.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+
+          repo  = os.environ['GITHUB_REPOSITORY']
+          token = os.environ.get('GH_TOKEN', '')
+
+          headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'ci'}
+          if token:
+              headers['Authorization'] = f'Bearer {token}'
+
+          req = urllib.request.Request(
+              f'https://api.github.com/repos/{repo}/releases?per_page=50',
+              headers=headers
+          )
+          releases = json.load(urllib.request.urlopen(req))
+
+          versions = []
+          for r in releases:
+              if r.get('draft'):
+                  continue
+              if r['tag_name'] == 'latest':
+                  continue
+              fw = next(
+                  (a for a in r.get('assets', []) if a['name'] == 'esp32s3_ble_ota.bin'),
+                  None
+              )
+              if not fw:
+                  continue
+              versions.append({
+                  'version':    r['tag_name'],
+                  'date':       r.get('published_at', '')[:10],
+                  'url':        fw['browser_download_url'],
+                  'prerelease': r.get('prerelease', False),
+                  'size':       fw.get('size', 0),
+              })
+
+          data = {
+              'ok':         True,
+              'latest':     versions[0]['version'] if versions else '',
+              'updated_at': datetime.now(timezone.utc).isoformat(),
+              'versions':   versions,
+          }
+          with open('versions.json', 'w', encoding='utf-8') as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+          print(f'生成 {len(versions)} 个版本')
+          for v in versions:
+              print(f"  {v['version']}  {v['date']}  {v['size']} bytes")
+          PY
+
+      - name: Commit & push
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add README.md versions.json
+          if git diff --cached --quiet; then
+            echo "无变化，跳过提交"
+          else
+            git commit -m "docs: update OTA metadata [skip ci]"
+            git push
+          fi

@@ -4,11 +4,24 @@ on:
   push:
     branches: [ main, master ]
     tags: [ 'v*' ]
+    paths-ignore:
+      - 'README.md'
+      - 'versions.json'
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布正式版本（自动递增 tag）'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
+
+# 串行执行，避免连续 push 导致 tag 号竞态
+concurrency:
+  group: build-main
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -18,22 +31,28 @@ jobs:
       image: espressif/idf:release-v5.4
     env:
       README_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
+      VERSIONS_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/versions.json
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0        # 必须：要读取所有历史 tag
+          fetch-tags: true
           submodules: 'recursive'
 
-      - name: Inject README_URL into sdkconfig.defaults
+      - name: Inject URLs into sdkconfig.defaults
         shell: bash
         run: |
-          if grep -q '^CONFIG_README_URL=' sdkconfig.defaults; then
-            sed -i "s|^CONFIG_README_URL=.*|CONFIG_README_URL=\"${README_URL}\"|" sdkconfig.defaults
-          else
-            echo "CONFIG_README_URL=\"${README_URL}\"" >> sdkconfig.defaults
-          fi
-          grep '^CONFIG_README_URL' sdkconfig.defaults
+          for pair in "README_URL:${README_URL}" "VERSIONS_URL:${VERSIONS_URL}"; do
+            key="${pair%%:*}"; val="${pair#*:}"
+            if grep -q "^CONFIG_${key}=" sdkconfig.defaults; then
+              sed -i "s|^CONFIG_${key}=.*|CONFIG_${key}=\"${val}\"|" sdkconfig.defaults
+            else
+              echo "CONFIG_${key}=\"${val}\"" >> sdkconfig.defaults
+            fi
+          done
+          grep -E '^CONFIG_(README|VERSIONS)_URL' sdkconfig.defaults
 
       - name: Set target
         shell: bash
@@ -67,35 +86,47 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      # push 到 main 时：创建/更新 latest Release（让 releases/latest/download 链接始终有效）
-      - name: Publish latest Release (main push only)
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest Build
-          body: |
-            自动构建自 `${{ github.sha }}`
-            - 提交时间：${{ github.event.head_commit.timestamp }}
-            - 提交人：${{ github.event.head_commit.author.name }}
-          prerelease: false
-          draft: false
-          files: |
-            build/esp32s3_ble_ota.bin
-            build/merged-flash.bin
-            build/bootloader/bootloader.bin
-            build/partition_table/partition-table.bin
+      # ---- 决定本次是否发布、发布什么 tag ----
+      - name: Compute release tag
+        id: tag
+        if: |
+          github.event_name != 'pull_request' &&
+          (github.ref == 'refs/heads/main' ||
+           github.ref == 'refs/heads/master' ||
+           startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'workflow_dispatch' && inputs.publish == true))
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            # 手动 push tag：直接使用
+            NAME="${GITHUB_REF#refs/tags/}"
+            echo "手动 tag: $NAME"
+          else
+            # push main / workflow_dispatch：自动递增 patch
+            git fetch --tags --force >/dev/null 2>&1
+            LATEST=$(git tag -l 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            if [ -z "$LATEST" ]; then
+              NAME="v1.0.0"
+            else
+              IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+              PATCH=${PATCH:-0}
+              NAME="v${MAJOR}.${MINOR}.$((PATCH+1))"
+            fi
+            echo "上一个 tag: ${LATEST:-（无）}  →  新 tag: $NAME"
+          fi
+          echo "name=$NAME" >> $GITHUB_OUTPUT
 
-      # 打 tag v* 时：创建正式 Release
-      - name: Publish versioned Release (tag only)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish Release
+        if: steps.tag.outputs.name != ''
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            build/esp32s3_ble_ota.bin
-            build/merged-flash.bin
-            build/bootloader/bootloader.bin
-            build/partition_table/partition-table.bin
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: ${{ steps.tag.outputs.name }}
           generate_release_notes: true
           draft: false
           prerelease: false
+          files: |
+            build/esp32s3_ble_ota.bin
+            build/merged-flash.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin

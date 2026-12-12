@@ -33,11 +33,17 @@ static const char *TAG = "wifi_mgr";
 #define WIFI_NVS_KEY_SSID  "ssid"
 #define WIFI_NVS_KEY_PASS  "password"
 
-/* ---- 用于从 README 解析固件链接的目标特征串 ---- */
+/* ---- 从 README 解析固件链接的特征串 ---- */
 #define FW_URL_FEATURE "esp32s3_ble_ota.bin"
-
-/* ---- README 中约定包含的占位关键字（CI 会替换为真实链接） ---- */
 #define README_URL_PLACEHOLDER "<!-- OTA_FW_URL -->"
+
+/* ---- 兜底：Kconfig 未声明时也能编译 ---- */
+#ifndef CONFIG_README_URL
+#define CONFIG_README_URL ""
+#endif
+#ifndef CONFIG_VERSIONS_URL
+#define CONFIG_VERSIONS_URL ""
+#endif
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
 static wifi_config_t      s_sta_config;
@@ -45,9 +51,6 @@ static wifi_config_t      s_last_config;
 static bool               s_has_last_config = false;
 static httpd_handle_t     s_http_server     = NULL;
 static char               s_ip_str[16]      = "0.0.0.0";
-
-/* 缓存最近一次拉取到的固件 URL（供 /check-update 和 /ota-from-url 共享） */
-static char               s_last_fw_url[256] = {0};
 
 /* ============================================================
  *  NVS 存取
@@ -85,44 +88,7 @@ static bool nvs_load_credentials(char *ssid, size_t ssid_len,
 }
 
 /* ============================================================
- *  从 README 文本中提取固件 URL
- *  策略：优先找 <!-- OTA_FW_URL --> 占位符后面的第一个 https:// 链接；
- *        找不到则扫描全文中包含 FW_URL_FEATURE 的连续非空白字符串。
- * ============================================================ */
-static bool extract_fw_url(const char *readme, char *out, size_t out_len)
-{
-    const char *p = strstr(readme, README_URL_PLACEHOLDER);
-    if (p) {
-        p += strlen(README_URL_PLACEHOLDER);
-        while (*p == ' ' || *p == '\n' || *p == '\r') p++;
-        if (strncmp(p, "https://", 8) == 0) {
-            size_t n = 0;
-            while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' &&
-                   p[n] != ')' && p[n] != ']' && p[n] != '"' && n < out_len - 1) {
-                out[n] = p[n]; n++;
-            }
-            out[n] = '\0';
-            if (strstr(out, FW_URL_FEATURE)) return true;
-        }
-    }
-
-    /* 回退：全文扫描包含 .bin 的链接 */
-    const char *q = readme;
-    while ((q = strstr(q, "https://")) != NULL) {
-        size_t n = 0;
-        while (q[n] && q[n] != ' ' && q[n] != '\n' && q[n] != '\r' &&
-               q[n] != ')' && q[n] != ']' && q[n] != '"' && n < out_len - 1) {
-            out[n] = q[n]; n++;
-        }
-        out[n] = '\0';
-        if (strstr(out, FW_URL_FEATURE)) return true;
-        q++;
-    }
-    return false;
-}
-
-/* ============================================================
- *  HTTP 客户端拉取 README（或任意文本）
+ *  HTTP 客户端拉取文本
  * ============================================================ */
 static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len,
                                int *out_len)
@@ -157,30 +123,59 @@ static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len,
 }
 
 /* ============================================================
- *  /check-update：后台拉取 README → 解析 URL → 返回 JSON
+ *  README 解析（/check-update 用）
+ * ============================================================ */
+static bool extract_fw_url(const char *readme, char *out, size_t out_len)
+{
+    const char *p = strstr(readme, README_URL_PLACEHOLDER);
+    if (p) {
+        p += strlen(README_URL_PLACEHOLDER);
+        while (*p == ' ' || *p == '\n' || *p == '\r') p++;
+        if (strncmp(p, "https://", 8) == 0) {
+            size_t n = 0;
+            while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' &&
+                   p[n] != ')' && p[n] != ']' && p[n] != '"' && n < out_len - 1) {
+                out[n] = p[n]; n++;
+            }
+            out[n] = '\0';
+            if (strstr(out, FW_URL_FEATURE)) return true;
+        }
+    }
+
+    const char *q = readme;
+    while ((q = strstr(q, "https://")) != NULL) {
+        size_t n = 0;
+        while (q[n] && q[n] != ' ' && q[n] != '\n' && q[n] != '\r' &&
+               q[n] != ')' && q[n] != ']' && q[n] != '"' && n < out_len - 1) {
+            out[n] = q[n]; n++;
+        }
+        out[n] = '\0';
+        if (strstr(out, FW_URL_FEATURE)) return true;
+        q++;
+    }
+    return false;
+}
+
+/* ============================================================
+ *  /check-update
  * ============================================================ */
 static void check_update_task(void *arg)
 {
     httpd_req_t *req = (httpd_req_t *)arg;
-
-    /* 从编译宏获取 README 原始 URL（CI 注入），回退到用户仓库 */
-    const char *readme_url = CONFIG_README_URL;
-    if (!readme_url || readme_url[0] == '\0') {
-        readme_url = "https://raw.githubusercontent.com/your-org/your-repo/main/README.md";
-    }
-
     static char readme_buf[8192];
-    int n = 0;
-    esp_err_t err = http_get_text(readme_url, readme_buf, sizeof(readme_buf), &n);
 
     cJSON *root = cJSON_CreateObject();
-    if (err != ESP_OK) {
+
+    if (!CONFIG_README_URL[0]) {
+        cJSON_AddBoolToObject(root, "ok", false);
+        cJSON_AddStringToObject(root, "error", "未配置 README_URL");
+    } else if (http_get_text(CONFIG_README_URL, readme_buf,
+                             sizeof(readme_buf), NULL) != ESP_OK) {
         cJSON_AddBoolToObject(root, "ok", false);
         cJSON_AddStringToObject(root, "error", "无法获取 README");
     } else {
         char url[256] = {0};
         if (extract_fw_url(readme_buf, url, sizeof(url))) {
-            strncpy(s_last_fw_url, url, sizeof(s_last_fw_url) - 1);
             cJSON_AddBoolToObject(root, "ok", true);
             cJSON_AddStringToObject(root, "url", url);
         } else {
@@ -211,7 +206,47 @@ static esp_err_t check_update_get_handler(httpd_req_t *req)
 }
 
 /* ============================================================
- *  /ota-from-url：从指定 URL 下载固件并升级
+ *  /versions —— 拉取 versions.json 原样转发
+ * ============================================================ */
+static void versions_task(void *arg)
+{
+    httpd_req_t *req = (httpd_req_t *)arg;
+    char *buf = malloc(16384);
+    bool ok = false;
+
+    if (buf) {
+        if (CONFIG_VERSIONS_URL[0]) {
+            if (http_get_text(CONFIG_VERSIONS_URL, buf, 16384, NULL) == ESP_OK) {
+                httpd_resp_set_type(req, "application/json");
+                httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+                ok = true;
+            }
+        }
+        free(buf);
+    }
+
+    if (!ok) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"versions\":[]}");
+    }
+
+    httpd_req_async_handler_complete(req);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t versions_get_handler(httpd_req_t *req)
+{
+    httpd_req_t *copy = NULL;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    xTaskCreate(versions_task, "versions", 8192, copy, 5, NULL);
+    return ESP_OK;
+}
+
+/* ============================================================
+ *  /ota-from-url —— 从指定 URL 下载并升级
  * ============================================================ */
 static void ota_from_url_task(void *arg)
 {
@@ -235,9 +270,7 @@ static void ota_from_url_task(void *arg)
         .timeout_ms = 30000,
         .keep_alive_enable = true,
     };
-    esp_https_ota_config_t ota_cfg = {
-        .http_config = &http_cfg,
-    };
+    esp_https_ota_config_t ota_cfg = { .http_config = &http_cfg };
 
     esp_err_t err = esp_https_ota(&ota_cfg);
     if (err == ESP_OK) {
@@ -265,7 +298,7 @@ static esp_err_t ota_from_url_post_handler(httpd_req_t *req)
 }
 
 /* ============================================================
- *  Web UI（美化版）
+ *  Web UI
  * ============================================================ */
 static const char *INDEX_HTML =
 "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -280,10 +313,10 @@ static const char *INDEX_HTML =
 "box-shadow:0 1px 3px rgba(0,0,0,.04);margin-bottom:1rem}"
 ".card h3{font-size:.95rem;font-weight:600;margin:0 0 .75rem;color:#374151}"
 "label{display:block;font-size:.8rem;font-weight:500;margin-bottom:.4rem;color:#6b7280}"
-"input[type=file],input[type=text]{width:100%;padding:.65rem;border:1.5px solid #d1d5db;"
+"input[type=file],input[type=text],select{width:100%;padding:.65rem;border:1.5px solid #d1d5db;"
 "border-radius:8px;font-size:.85rem;background:#fafafa;outline:none;transition:border .15s}"
-"input[type=text]{margin-bottom:.75rem}"
-"input[type=text]:focus{border-color:#6366f1;background:#fff}"
+"input[type=text],select{margin-bottom:.75rem}"
+"input[type=text]:focus,select:focus{border-color:#6366f1;background:#fff}"
 "input[type=file]{border-style:dashed;cursor:pointer}"
 "input[type=file]:hover{border-color:#6366f1;background:#f5f3ff}"
 "button{width:100%;padding:.7rem;margin-top:.6rem;border:none;border-radius:8px;"
@@ -300,12 +333,14 @@ static const char *INDEX_HTML =
 "<h1>ESP32-S3 OTA</h1>"
 "<p class='ver'>当前固件：<b id='v'>加载中…</b></p>"
 
-/* ---- 卡片 1：从 URL 检查更新 ---- */
+/* ---- 卡片 1：多版本选择 + URL 升级 ---- */
 "<div class='card'>"
-"<h3>🌐 从 GitHub 检查更新</h3>"
+"<h3>🌐 从 GitHub 选择版本升级</h3>"
+"<label>选择版本（自动填充下方链接）</label>"
+"<select id='verSel'><option value=''>加载中…</option></select>"
 "<label>固件下载链接（可手动修改）</label>"
-"<input type='text' id='url' placeholder='https://github.com/.../releases/latest/download/esp32s3_ble_ota.bin'>"
-"<button id='checkBtn' onclick='checkUpdate()'>检查更新</button>"
+"<input type='text' id='url' placeholder='https://github.com/.../releases/download/v1.0.0/esp32s3_ble_ota.bin'>"
+"<button id='checkBtn' onclick='checkUpdate()'>检查最新</button>"
 "<button class='sec' id='upBtn' onclick='otaFromUrl()' disabled>确认升级</button>"
 "<div class='bar' id='bar1'><div id='prog1'></div></div>"
 "<p id='msg'></p>"
@@ -323,7 +358,26 @@ static const char *INDEX_HTML =
 "<script>"
 "fetch('/info').then(r=>r.text()).then(t=>document.getElementById('v').textContent=t);"
 
-/* 检查更新 */
+/* 加载版本列表 */
+"(function loadVersions(){"
+"var sel=document.getElementById('verSel');"
+"fetch('/versions').then(r=>r.json()).then(j=>{"
+"var vs=(j&&j.versions)||[];"
+"if(vs.length===0){sel.innerHTML='<option value=\"\">（暂无版本列表，请手动输入链接）</option>';return;}"
+"sel.innerHTML='<option value=\"\">-- 请选择版本 --</option>';"
+"vs.forEach(function(v){var o=document.createElement('option');"
+"o.value=v.url;o.textContent=v.version+'  ('+v.date+')';sel.appendChild(o);});"
+"}).catch(function(){sel.innerHTML='<option value=\"\">（无法获取版本列表，请手动输入）</option>';});"
+"})();"
+
+/* 版本选择 → 自动填充 URL */
+"document.getElementById('verSel').onchange=function(){"
+"var v=this.value;if(!v)return;"
+"document.getElementById('url').value=v;"
+"document.getElementById('upBtn').disabled=false;"
+"var m=document.getElementById('msg');m.textContent='已选择版本';m.className='ok';};"
+
+/* 检查最新 */
 "function checkUpdate(){"
 "var btn=document.getElementById('checkBtn'),msg=document.getElementById('msg');"
 "btn.disabled=true;msg.textContent='正在获取 README…';msg.className='';"
@@ -336,15 +390,16 @@ static const char *INDEX_HTML =
 /* 从 URL 升级 */
 "function otaFromUrl(){"
 "var url=document.getElementById('url').value.trim();"
-"if(!url){alert('请先获取或输入固件链接');return;}"
+"if(!url){alert('请选择版本或输入固件链接');return;}"
 "if(!confirm('确认从以下地址升级？\\n'+url))return;"
 "var btn=document.getElementById('upBtn'),bar=document.getElementById('bar1'),"
 "prog=document.getElementById('prog1'),msg=document.getElementById('msg');"
 "btn.disabled=true;bar.style.display='block';msg.textContent='正在下载并写入…';msg.className='';"
 "var x=new XMLHttpRequest();x.open('POST','/ota-from-url');"
 "x.timeout=180000;"
-"x.onload=function(){if(x.status===200){msg.textContent='升级成功，设备重启中…';msg.className='ok';"
-"prog.style.width='100%';}else{msg.textContent='失败: '+x.responseText;msg.className='err';btn.disabled=false;}};"
+"x.onload=function(){if(x.status===200){msg.textContent='升级成功，设备重启中…';"
+"msg.className='ok';prog.style.width='100%';}"
+"else{msg.textContent='失败: '+x.responseText;msg.className='err';btn.disabled=false;}};"
 "x.onerror=function(){msg.textContent='网络错误';msg.className='err';btn.disabled=false;};"
 "x.send(url);}"
 
@@ -365,7 +420,7 @@ static const char *INDEX_HTML =
 "</script></body></html>";
 
 /* ============================================================
- *  原有 OTA handlers
+ *  基础 handlers
  * ============================================================ */
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
@@ -425,26 +480,28 @@ esp_err_t wifi_manager_start_http_ota(void)
     if (s_http_server) return ESP_OK;
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers  = 10;
+    cfg.max_uri_handlers  = 12;
     cfg.lru_purge_enable  = true;
     cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 30;
 
     if (httpd_start(&s_http_server, &cfg) != ESP_OK) { s_http_server = NULL; return ESP_FAIL; }
 
-    httpd_uri_t root_uri     = {.uri = "/",             .method = HTTP_GET,  .handler = root_get_handler};
-    httpd_uri_t info_uri     = {.uri = "/info",         .method = HTTP_GET,  .handler = info_get_handler};
-    httpd_uri_t update_uri   = {.uri = "/update",       .method = HTTP_POST, .handler = update_post_handler};
-    httpd_uri_t check_uri    = {.uri = "/check-update", .method = HTTP_GET,  .handler = check_update_get_handler};
-    httpd_uri_t ota_url_uri  = {.uri = "/ota-from-url", .method = HTTP_POST, .handler = ota_from_url_post_handler};
+    httpd_uri_t root_uri      = {.uri = "/",             .method = HTTP_GET,  .handler = root_get_handler};
+    httpd_uri_t info_uri      = {.uri = "/info",         .method = HTTP_GET,  .handler = info_get_handler};
+    httpd_uri_t update_uri    = {.uri = "/update",       .method = HTTP_POST, .handler = update_post_handler};
+    httpd_uri_t check_uri     = {.uri = "/check-update", .method = HTTP_GET,  .handler = check_update_get_handler};
+    httpd_uri_t versions_uri  = {.uri = "/versions",     .method = HTTP_GET,  .handler = versions_get_handler};
+    httpd_uri_t ota_url_uri   = {.uri = "/ota-from-url", .method = HTTP_POST, .handler = ota_from_url_post_handler};
 
     httpd_register_uri_handler(s_http_server, &root_uri);
     httpd_register_uri_handler(s_http_server, &info_uri);
     httpd_register_uri_handler(s_http_server, &update_uri);
     httpd_register_uri_handler(s_http_server, &check_uri);
+    httpd_register_uri_handler(s_http_server, &versions_uri);
     httpd_register_uri_handler(s_http_server, &ota_url_uri);
 
-    ESP_LOGI(TAG, "HTTP OTA 已启动（含 /check-update 和 /ota-from-url）");
+    ESP_LOGI(TAG, "HTTP OTA 已启动（含 /versions 多版本选择）");
     return ESP_OK;
 }
 
@@ -580,14 +637,10 @@ esp_err_t wifi_manager_fetch_fw_url(char *out_url, size_t len)
 {
     if (!out_url || len == 0) return ESP_ERR_INVALID_ARG;
     if (!wifi_manager_is_connected()) return ESP_ERR_INVALID_STATE;
-
-    const char *readme_url = CONFIG_README_URL;
-    if (!readme_url || readme_url[0] == '\0') {
-        readme_url = "https://raw.githubusercontent.com/your-org/your-repo/main/README.md";
-    }
+    if (!CONFIG_README_URL[0]) return ESP_ERR_INVALID_STATE;
 
     static char readme_buf[8192];
-    if (http_get_text(readme_url, readme_buf, sizeof(readme_buf), NULL) != ESP_OK) {
+    if (http_get_text(CONFIG_README_URL, readme_buf, sizeof(readme_buf), NULL) != ESP_OK) {
         return ESP_FAIL;
     }
 

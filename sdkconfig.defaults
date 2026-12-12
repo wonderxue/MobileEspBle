@@ -29,11 +29,10 @@ CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 # ---- TLS certificate bundle ----
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 
-# ---- esp_ota_service: 启用 BLE source（关键！不加此选项 source_ble 不会被编译） ----
+# ---- esp_ota_service ----
 CONFIG_OTA_ENABLE_BLE_SOURCE=y
-
-# ---- 可选：强制版本号递增检查，防止降级 ----
 CONFIG_OTA_FORCE_VERSION_CHECK=y
 
-# ---- 自定义配置项（在 main/Kconfig.projbuild 中声明） ----
+# ---- 自定义配置项（CI 会覆盖，本地留空即可） ----
 CONFIG_README_URL=""
+CONFIG_VERSIONS_URL=""

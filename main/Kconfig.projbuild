@@ -4,9 +4,14 @@ menu "App Configuration"
         string "README raw URL for OTA check-update"
         default ""
         help
-            URL of the raw README.md containing the OTA firmware link.
+            URL of the raw README.md containing the latest OTA firmware link.
             GitHub Actions injects this value at build time.
-            Example:
-              https://raw.githubusercontent.com/wonderxue/MobileEspBle/main/README.md
+
+    config VERSIONS_URL
+        string "versions.json raw URL for multi-version selector"
+        default ""
+        help
+            URL of the raw versions.json listing all published firmware versions.
+            GitHub Actions injects this value at build time.
 
 endmenu
