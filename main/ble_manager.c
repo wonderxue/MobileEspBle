@@ -13,6 +13,7 @@
 #include "esp_partition.h"
 #include "esp_ota_ops.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -29,7 +30,7 @@
 #include "esp_ota_service_source_ble.h"
 #include "esp_ota_service_target.h"
 #include "esp_ota_service_target_app.h"
-#include "esp_ota_service_checker.h" 
+#include "esp_ota_service_checker.h"
 #include "esp_ota_service_checker_app.h"
 
 static const char *TAG = "ble_mgr";
@@ -330,8 +331,6 @@ static void notify_task(void *arg)
 
         int rc = ble_gatts_notify_custom(g_conn_handle, g_noti_val_handle, om);
         
-        // 删除了这里的 ESP_LOGI(TAG, "notify: %s", msg); 
-        // 避免每秒刷屏把网页 WebSocket 挤爆，底层发到手机即可
         if (rc != 0) {
             ESP_LOGW(TAG, "notify failed: %d", rc);
         }
@@ -381,9 +380,10 @@ static void ble_ota_init(void)
     esp_service_event_subscribe((esp_service_t *)svc, &sub);
 
     esp_ota_service_source_t *ble_src = NULL;
+    // 如果底层 NimBLE 未就绪，这里会返回 ESP_ERR_INVALID_STATE
     err = esp_ota_service_source_ble_create(NULL, &ble_src);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "source_ble_create 失败 (确认 CONFIG_OTA_ENABLE_BLE_SOURCE=y): %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "source_ble_create 失败: %s", esp_err_to_name(err));
         return;
     }
 
@@ -439,9 +439,15 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
         }
     }
 
+    // 【修复】检查堆内存
+    ESP_LOGI(TAG, "当前可用内部 RAM: %u 字节", (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 20 * 1024) {
+        ESP_LOGE(TAG, "内存不足（<20KB），可能导致 BLE 初始化失败！");
+    }
+
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "nimble_port_init 失败: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -454,7 +460,6 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
     if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
     if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
-    // 确保 OTA 服务在 NimBLE 启动前注册
     ble_ota_init();
 
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);

@@ -27,7 +27,6 @@
 #include "nvs_flash.h"
 #include "cJSON.h"
 
-/* 引入 CMake 嵌入的 HTML 文件 */
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[]   asm("_binary_index_html_end");
 
@@ -56,22 +55,16 @@ static bool               s_is_reconfiguring = false;
 static httpd_handle_t     s_http_server     = NULL;
 static char               s_ip_str[16]      = "0.0.0.0";
 
-/* ---- WebSocket 日志缓冲 ---- */
 #define WS_BUF_SIZE 8192
 static char s_ws_buf[WS_BUF_SIZE] = {0};
 static size_t s_ws_buf_len = 0;
 static SemaphoreHandle_t s_ws_buf_mutex = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
 
-// 判断是否为重要日志（过滤掉底层库的频繁刷屏）
 static bool is_important_log(const char *log_str)
 {
-    // 错误和警告绝对发
     if (strstr(log_str, "E (") || strstr(log_str, "W (")) return true;
-    // 自己的模块逻辑发
     if (strstr(log_str, "wifi_mgr") || strstr(log_str, "ble_mgr") || strstr(log_str, "app")) return true;
-    
-    // 其他（如 NimBLE, wifi 底层协议栈等）发到串口就行，不发给网页
     return false;
 }
 
@@ -83,14 +76,11 @@ static int log_vprintf(const char *fmt, va_list ap)
     int len = vsnprintf(buf, sizeof(buf), fmt, ap_copy);
     va_end(ap_copy);
 
-    // 保证所有日志都输出到串口
     if (s_old_vprintf) s_old_vprintf(fmt, ap);
 
-    // 只有重要日志才存入 WiFi 缓冲区
     if (len > 0 && is_important_log(buf) && s_ws_buf_mutex) {
         if (xSemaphoreTake(s_ws_buf_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             if (s_ws_buf_len + len >= WS_BUF_SIZE) {
-                // 缓冲区满了，丢弃旧的一半，保留最新的
                 size_t keep = WS_BUF_SIZE / 2;
                 memmove(s_ws_buf, s_ws_buf + (s_ws_buf_len - keep), keep);
                 s_ws_buf_len = keep;
@@ -104,12 +94,10 @@ static int log_vprintf(const char *fmt, va_list ap)
     return len;
 }
 
-// 每 1 秒打包发送一次日志
 static void ws_log_task(void *arg)
 {
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        
         if (!s_http_server || s_ws_buf_len == 0) continue;
 
         size_t max_clients = 5;
@@ -126,7 +114,6 @@ static void ws_log_task(void *arg)
             
             if (has_ws && xSemaphoreTake(s_ws_buf_mutex, portMAX_DELAY) == pdTRUE) {
                 if (s_ws_buf_len > 0) {
-                    // 拷贝一份数据异步发送，防止发送过程中被 log_vprintf 篡改
                     char *send_buf = strdup(s_ws_buf);
                     if (send_buf) {
                         httpd_ws_frame_t ws_pkt = {
@@ -140,8 +127,6 @@ static void ws_log_task(void *arg)
                             }
                         }
                         free(send_buf);
-                        
-                        // 发送完毕，清空缓冲区
                         s_ws_buf_len = 0;
                         s_ws_buf[0] = '\0';
                     }
@@ -164,7 +149,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
 
     if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
         if (strcmp((char*)ws_pkt.payload, "__GET_HISTORY__") == 0) {
-            // 网页刚连上，立刻把积压的历史日志发过去
             if (s_ws_buf_len > 0 && xSemaphoreTake(s_ws_buf_mutex, portMAX_DELAY) == pdTRUE) {
                 httpd_ws_frame_t frame = {
                     .type = HTTPD_WS_TYPE_TEXT,
@@ -178,15 +162,11 @@ static esp_err_t ws_handler(httpd_req_t *req)
             }
             return ESP_OK;
         }
-        // 网页发来的手动指令直接回显
         httpd_ws_send_frame(req, &ws_pkt);
     }
     return ESP_OK;
 }
 
-/* ============================================================
- *  NVS 存取
- * ============================================================ */
 static esp_err_t nvs_save_credentials(const char *ssid, const char *password)
 {
     nvs_handle_t h;
@@ -214,9 +194,6 @@ static bool nvs_load_credentials(char *ssid, size_t ssid_len, char *pass, size_t
     return true;
 }
 
-/* ============================================================
- *  HTTP 拉取（自动处理重定向）
- * ============================================================ */
 typedef struct {
     char *buf;
     size_t buf_len;
@@ -249,7 +226,7 @@ static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *
     esp_http_client_config_t cfg = { 
         .url = url, 
         .crt_bundle_attach = esp_crt_bundle_attach, 
-        .timeout_ms = 15000, 
+        .timeout_ms = 10000, // 缩短超时，防止长时间阻塞
         .disable_auto_redirect = false,
         .event_handler = http_event_handler,
         .user_data = &resp
@@ -284,7 +261,6 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
             if (strstr(out, FW_URL_FEATURE)) return true;
         }
     }
-    
     const char *q = readme;
     while ((q = strstr(q, "https://")) != NULL) {
         size_t n = 0;
@@ -317,7 +293,6 @@ static void check_update_task(void *arg)
         } else {
             cJSON_AddBoolToObject(root, "ok", false);
             cJSON_AddStringToObject(root, "error", "README 中未找到固件链接");
-            ESP_LOGE(TAG, ">>> 解析失败，未找到标记或固件名");
         }
     }
 
@@ -394,7 +369,7 @@ static void ota_from_url_task(void *arg)
     esp_http_client_config_t http_cfg = {
         .url = url,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 15000,
+        .timeout_ms = 30000,
         .keep_alive_enable = true,
         .disable_auto_redirect = false,
     };
@@ -453,9 +428,6 @@ static esp_err_t ota_from_url_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* ============================================================
- *  基础 handlers
- * ============================================================ */
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
     size_t size = index_html_end - index_html_start;
@@ -526,6 +498,8 @@ esp_err_t wifi_manager_start_http_ota(void)
     cfg.lru_purge_enable  = true;
     cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 30;
+    // 增加最大并发 socket 数量，防止网页疯狂重连导致端口耗尽
+    cfg.max_open_sockets  = 10; 
 
     if (httpd_start(&s_http_server, &cfg) != ESP_OK) { s_http_server = NULL; return ESP_FAIL; }
 

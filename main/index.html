@@ -104,7 +104,6 @@
             ws.onopen = function() {
                 console.log("WebSocket 已连接");
                 term.innerHTML += '<span style="color:#059669">[WebSocket 已连接]</span>\n';
-                // 连上后立即请求历史缓存日志（包含开机初始化信息）
                 ws.send('__GET_HISTORY__');
             };
             
@@ -114,8 +113,8 @@
             };
             
             ws.onclose = function() {
-                term.innerHTML += '<span style="color:#dc2626">[WebSocket 已断开，正在重连...]</span>\n';
-                setTimeout(connectWebSocket, 2000);
+                term.innerHTML += '<span style="color:#dc2626">[WebSocket 已断开，5秒后重连...]</span>\n';
+                setTimeout(connectWebSocket, 5000); // 修改为 5 秒重连，避免拖死 ESP32
             };
             
             ws.onerror = function() {
@@ -272,3 +271,4 @@
         }
     </script>
 </body>
+</html>
