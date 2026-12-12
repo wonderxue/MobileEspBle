@@ -1,7 +1,3 @@
-# ---------------------------------------------------------------------------
-# ESP-IDF v5.2 及以前：UART/GPIO 等驱动属于旧的 "driver" 组件
-# ESP-IDF v5.3 及以后：拆分为 esp_driver_uart / esp_driver_gpio 等
-# ---------------------------------------------------------------------------
 if(IDF_VERSION_MAJOR GREATER 5 OR
    (IDF_VERSION_MAJOR EQUAL 5 AND IDF_VERSION_MINOR GREATER_EQUAL 3))
     set(DRIVER_REQUIRES esp_driver_uart esp_driver_gpio)
@@ -15,6 +11,7 @@ idf_component_register(
         "wifi_manager.c"
         "ble_manager.c"
     INCLUDE_DIRS "."
+    EMBED_TXTFILES "index.html"  # <--- 新增这一行，把 HTML 嵌入
     REQUIRES
         nvs_flash
         esp_wifi
@@ -27,7 +24,7 @@ idf_component_register(
         bt
         esp_timer
         json
-        mbedtls              # 修复 esp_crt_bundle.h 找不到
-        esp_service          # esp_ota_service 事件订阅所需
+        mbedtls
+        esp_service
         ${DRIVER_REQUIRES}
 )

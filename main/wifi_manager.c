@@ -27,6 +27,10 @@
 #include "nvs_flash.h"
 #include "cJSON.h"
 
+/* 引入 CMake 嵌入的 HTML 文件 */
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[]   asm("_binary_index_html_end");
+
 static const char *TAG = "wifi_mgr";
 
 #define WIFI_CONNECTED_BIT BIT0
@@ -49,7 +53,7 @@ static EventGroupHandle_t s_wifi_event_group = NULL;
 static wifi_config_t      s_sta_config;
 static wifi_config_t      s_last_config;
 static bool               s_has_last_config = false;
-static bool               s_is_reconfiguring = false; // 防重连冲突标志位
+static bool               s_is_reconfiguring = false;
 static httpd_handle_t     s_http_server     = NULL;
 static char               s_ip_str[16]      = "0.0.0.0";
 
@@ -57,7 +61,6 @@ static char               s_ip_str[16]      = "0.0.0.0";
 static QueueHandle_t s_log_queue = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
 
-// 日志拦截回调
 static int log_vprintf(const char *fmt, va_list ap)
 {
     char buf[256];
@@ -66,22 +69,17 @@ static int log_vprintf(const char *fmt, va_list ap)
     int len = vsnprintf(buf, sizeof(buf), fmt, ap_copy);
     va_end(ap_copy);
 
-    if (s_old_vprintf) {
-        s_old_vprintf(fmt, ap); // 保留串口输出
-    }
+    if (s_old_vprintf) s_old_vprintf(fmt, ap);
 
     if (len > 0 && s_log_queue) {
         char *copy = strdup(buf);
         if (copy) {
-            if (xQueueSend(s_log_queue, &copy, 0) != pdPASS) {
-                free(copy); // 队列满则丢弃，防止内存泄漏
-            }
+            if (xQueueSend(s_log_queue, &copy, 0) != pdPASS) free(copy);
         }
     }
     return len;
 }
 
-// WebSocket 日志推送任务
 static void ws_log_task(void *arg)
 {
     char *log_str = NULL;
@@ -109,24 +107,16 @@ static void ws_log_task(void *arg)
     }
 }
 
-// WebSocket Handler
 static esp_err_t ws_handler(httpd_req_t *req)
 {
-    if (req->method == HTTP_GET) {
-        return ESP_OK;
-    }
+    if (req->method == HTTP_GET) return ESP_OK;
     httpd_ws_frame_t ws_pkt;
     uint8_t buf[128] = {0};
     ws_pkt.payload = buf;
     ws_pkt.len = sizeof(buf) - 1;
-
     esp_err_t ret = httpd_ws_recv_frame(req, &ws_pkt, ws_pkt.len);
     if (ret != ESP_OK) return ret;
-
-    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
-        ESP_LOGI(TAG, "收到网页消息: %s", ws_pkt.payload);
-        httpd_ws_send_frame(req, &ws_pkt); 
-    }
+    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) httpd_ws_send_frame(req, &ws_pkt);
     return ESP_OK;
 }
 
@@ -149,32 +139,24 @@ static bool nvs_load_credentials(char *ssid, size_t ssid_len, char *pass, size_t
 {
     nvs_handle_t h;
     if (nvs_open(WIFI_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
-
     size_t len = ssid_len;
     esp_err_t err = nvs_get_str(h, WIFI_NVS_KEY_SSID, ssid, &len);
     if (err != ESP_OK || ssid[0] == '\0') { nvs_close(h); return false; }
-
     len = pass_len;
     err = nvs_get_str(h, WIFI_NVS_KEY_PASS, pass, &len);
     if (err == ESP_ERR_NVS_NOT_FOUND) pass[0] = '\0';
     else if (err != ESP_OK) { nvs_close(h); return false; }
-
     nvs_close(h);
     return true;
 }
 
-/* ============================================================
- *  HTTP 客户端与解析
- * ============================================================ */
 static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *out_len)
 {
-    esp_http_client_config_t cfg = { .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 15000 };
+    esp_http_client_config_t cfg = { .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 15000, .disable_auto_redirect = false };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return ESP_FAIL;
-
     esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK) { esp_http_client_cleanup(client); return err; }
-
     esp_http_client_fetch_headers(client);
     int total = 0;
     while (total < (int)buf_len - 1) {
@@ -184,7 +166,6 @@ static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *
     }
     buf[total] = '\0';
     if (out_len) *out_len = total;
-
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     return (total > 0) ? ESP_OK : ESP_FAIL;
@@ -198,9 +179,7 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
         while (*p == ' ' || *p == '\n' || *p == '\r') p++;
         if (strncmp(p, "https://", 8) == 0) {
             size_t n = 0;
-            while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' && p[n] != ')' && p[n] != ']' && p[n] != '"' && n < out_len - 1) {
-                out[n] = p[n]; n++;
-            }
+            while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' && p[n] != ')' && p[n] != ']' && p[n] != '"' && n < out_len - 1) { out[n] = p[n]; n++; }
             out[n] = '\0';
             if (strstr(out, FW_URL_FEATURE)) return true;
         }
@@ -208,9 +187,7 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
     const char *q = readme;
     while ((q = strstr(q, "https://")) != NULL) {
         size_t n = 0;
-        while (q[n] && q[n] != ' ' && q[n] != '\n' && q[n] != '\r' && q[n] != ')' && q[n] != ']' && q[n] != '"' && n < out_len - 1) {
-            out[n] = q[n]; n++;
-        }
+        while (q[n] && q[n] != ' ' && q[n] != '\n' && q[n] != '\r' && q[n] != ')' && q[n] != ']' && q[n] != '"' && n < out_len - 1) { out[n] = q[n]; n++; }
         out[n] = '\0';
         if (strstr(out, FW_URL_FEATURE)) return true;
         q++;
@@ -218,9 +195,6 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
     return false;
 }
 
-/* ============================================================
- *  异步 OTA 任务
- * ============================================================ */
 static void check_update_task(void *arg)
 {
     httpd_req_t *req = (httpd_req_t *)arg;
@@ -247,7 +221,6 @@ static void check_update_task(void *arg)
     char *json_str = cJSON_PrintUnformatted(root);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, json_str);
-
     free(json_str);
     cJSON_Delete(root);
     httpd_req_async_handler_complete(req);
@@ -305,19 +278,63 @@ static void ota_from_url_task(void *arg)
     }
     url[received] = '\0';
 
-    ESP_LOGI(TAG, "OTA from URL: %s", url);
+    for (int i = 0; i < received; i++) {
+        if (url[i] == '\r' || url[i] == '\n') { url[i] = '\0'; break; }
+    }
 
-    esp_http_client_config_t http_cfg = { .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 30000, .keep_alive_enable = true };
+    ESP_LOGI(TAG, "开始 OTA 下载: %s", url);
+
+    esp_https_ota_handle_t ota_handle = NULL;
+    esp_http_client_config_t http_cfg = {
+        .url = url,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 15000,
+        .keep_alive_enable = true,
+        .disable_auto_redirect = false,
+    };
     esp_https_ota_config_t ota_cfg = { .http_config = &http_cfg };
 
-    if (esp_https_ota(&ota_cfg) == ESP_OK) {
-        httpd_resp_sendstr(req, "OK");
-        vTaskDelay(pdMS_TO_TICKS(800));
-        esp_restart();
-    } else {
-        ESP_LOGE(TAG, "esp_https_ota failed");
-        httpd_resp_sendstr(req, "ota failed");
+    esp_err_t err = esp_https_ota_begin(&ota_cfg, &ota_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA 初始化失败: %s", esp_err_to_name(err));
+        httpd_resp_sendstr(req, "ota_begin_failed");
+        goto cleanup;
     }
+
+    int last_progress = -1;
+    while (1) {
+        err = esp_https_ota_perform(ota_handle);
+        if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) break;
+
+        int total_size = esp_https_ota_get_image_size(ota_handle);
+        int read_size = esp_https_ota_get_image_len_read(ota_handle);
+        
+        if (total_size > 0) {
+            int progress = (read_size * 100) / total_size;
+            if (progress / 10 > last_progress / 10) {
+                ESP_LOGI(TAG, "OTA 进度: %d%% (%d/%d bytes)", progress, read_size, total_size);
+                last_progress = progress;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA 下载中断: %s", esp_err_to_name(err));
+        httpd_resp_sendstr(req, "ota_perform_failed");
+    } else {
+        if (esp_https_ota_finish(ota_handle) == ESP_OK) {
+            ESP_LOGI(TAG, "OTA 校验成功，准备重启");
+            httpd_resp_sendstr(req, "OK");
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            esp_restart();
+        } else {
+            ESP_LOGE(TAG, "OTA 校验失败");
+            httpd_resp_sendstr(req, "ota_finish_failed");
+        }
+    }
+
+cleanup:
     httpd_req_async_handler_complete(req);
     vTaskDelete(NULL);
 }
@@ -331,162 +348,13 @@ static esp_err_t ota_from_url_post_handler(httpd_req_t *req)
 }
 
 /* ============================================================
- *  Web UI（完整侧边栏 + 串口日志）
+ *  基础 handlers
  * ============================================================ */
-static const char *INDEX_HTML =
-"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>ESP32-S3 控制台</title>"
-"<style>"
-"*{box-sizing:border-box;margin:0;padding:0}"
-"body{font-family:system-ui,-apple-system,sans-serif;background:#f8f9fc;color:#1a1a2e;display:flex;height:100vh;overflow:hidden}"
-".sidebar{width:200px;background:#fff;border-right:1px solid #e5e7eb;display:flex;flex-direction:column;padding:1rem 0;flex-shrink:0}"
-".sidebar h2{font-size:1.1rem;padding:0 1rem;margin-bottom:1.5rem;color:#4f46e5}"
-".menu-item{padding:.75rem 1rem;cursor:pointer;font-size:.9rem;color:#4b5563;transition:all .2s}"
-".menu-item:hover{background:#f3f4f6}"
-".menu-item.active{background:#eef2ff;color:#4f46e5;font-weight:600;border-right:3px solid #4f46e5}"
-".content{flex:1;padding:2rem;overflow-y:auto;display:none}"
-".content.active{display:block}"
-"h1{font-size:1.35rem;margin-bottom:1.25rem;font-weight:600}"
-".card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:1.25rem;box-shadow:0 1px 3px rgba(0,0,0,.04);margin-bottom:1rem;max-width:600px}"
-".card h3{font-size:.95rem;font-weight:600;margin:0 0 .75rem;color:#374151}"
-"label{display:block;font-size:.8rem;font-weight:500;margin-bottom:.4rem;color:#6b7280}"
-"input[type=file],input[type=text],select{width:100%;padding:.65rem;border:1.5px solid #d1d5db;border-radius:8px;font-size:.85rem;background:#fafafa;outline:none}"
-"input[type=text],select{margin-bottom:.75rem}"
-"button{width:100%;padding:.7rem;margin-top:.6rem;border:none;border-radius:8px;background:#4f46e5;color:#fff;font-size:.9rem;font-weight:500;cursor:pointer;transition:background .15s}"
-"button:hover{background:#4338ca}button:disabled{background:#a5b4fc;cursor:not-allowed}"
-"button.sec{background:#f3f4f6;color:#374151}"
-".bar{height:8px;background:#e5e7eb;border-radius:99px;overflow:hidden;margin:.9rem 0 .4rem;display:none}"
-".bar>div{height:100%;width:0;background:linear-gradient(90deg,#6366f1,#8b5cf6);transition:width .2s}"
-".msg{font-size:.82rem;color:#6b7280;min-height:1.1em;margin-top:.4rem}"
-".msg.ok{color:#059669}.msg.err{color:#dc2626}"
-"#terminal{background:#1e1e1e;color:#d4d4d4;font-family:monospace;font-size:.85rem;padding:1rem;border-radius:8px;height:60vh;overflow-y:auto;white-space:pre-wrap;margin-bottom:1rem;border:1px solid #333}"
-".input-group{display:flex;gap:.5rem;max-width:800px}"
-".input-group input{flex:1;margin:0}"
-".input-group button{width:auto;margin:0;padding:0 1.5rem}"
-"</style></head><body>"
-
-"<aside class='sidebar'>"
-"<h2>ESP32 工具箱</h2>"
-"<div class='menu-item active' onclick='switchTab(\"ota\")'>网络 OTA 升级</div>"
-"<div class='menu-item' onclick='switchTab(\"log\")'>串口日志监控</div>"
-"</aside>"
-
-"<main style='flex:1;overflow:hidden;'>"
-"<div id='page-ota' class='content active'>"
-"<h1>网络 OTA 升级</h1>"
-"<p style='color:#6b7280;font-size:.85rem;margin-bottom:1rem'>当前固件：<b id='v'>加载中…</b></p>"
-"<div class='card'>"
-"<h3>🌐 从 GitHub 选择版本</h3>"
-"<label>选择版本</label>"
-"<select id='verSel'><option value=''>加载中…</option></select>"
-"<label>固件下载链接 (可手动修改)</label>"
-"<input type='text' id='url' placeholder='https://...'>"
-"<button id='checkBtn' onclick='checkUpdate()'>检查最新</button>"
-"<button class='sec' id='upBtn' onclick='otaFromUrl()' disabled>确认升级</button>"
-"<div class='bar' id='bar1'><div id='prog1'></div></div>"
-"<p id='msg' class='msg'></p>"
-"</div>"
-"<div class='card'>"
-"<h3>📁 本地固件上传</h3>"
-"<input type='file' id='f' accept='.bin'>"
-"<button id='uploadBtn' onclick='uploadLocal()'>上传并升级</button>"
-"<div class='bar' id='bar2'><div id='prog2'></div></div>"
-"<p id='msg2' class='msg'></p>"
-"</div>"
-"</div>"
-
-"<div id='page-log' class='content'>"
-"<h1>串口实时日志</h1>"
-"<div id='terminal'></div>"
-"<div class='input-group'>"
-"<input type='text' id='cmdInput' placeholder='发送数据到 ESP32...' onkeypress='if(event.key===\"Enter\") sendCmd()'>"
-"<button onclick='sendCmd()'>发送</button>"
-"</div>"
-"</div>"
-"</main>"
-
-"<script>"
-"function switchTab(tab){"
-"document.querySelectorAll('.menu-item').forEach(el=>el.classList.remove('active'));"
-"document.querySelectorAll('.content').forEach(el=>el.classList.remove('active'));"
-"event.target.classList.add('active');"
-"document.getElementById('page-'+tab).classList.add('active');"
-"}"
-
-"var ws = new WebSocket('ws://' + location.host + '/ws');"
-"var term = document.getElementById('terminal');"
-"ws.onmessage = function(e) {"
-"term.innerHTML += e.data;"
-"term.scrollTop = term.scrollHeight;"
-"};"
-"ws.onclose = function() {"
-"term.innerHTML += '<span style=\"color:red\">[WebSocket 已断开]</span>\n';"
-"};"
-"function sendCmd(){"
-"var input = document.getElementById('cmdInput');"
-"if(ws.readyState === WebSocket.OPEN && input.value){"
-"ws.send(input.value);"
-"input.value='';"
-"}}"
-
-"fetch('/info').then(r=>r.text()).then(t=>document.getElementById('v').textContent=t);"
-"(function loadVersions(){"
-"var sel=document.getElementById('verSel');"
-"fetch('/versions').then(r=>r.json()).then(j=>{"
-"var vs=(j&&j.versions)||[];"
-"if(vs.length===0){sel.innerHTML='<option value=\"\">（暂无版本列表，请手动输入链接）</option>';return;}"
-"sel.innerHTML='<option value=\"\">-- 请选择版本 --</option>';"
-"vs.forEach(function(v){var o=document.createElement('option');"
-"o.value=v.url;o.textContent=v.version+'  ('+v.date+')';sel.appendChild(o);});"
-"}).catch(function(){sel.innerHTML='<option value=\"\">（无法获取版本列表，请手动输入）</option>';});"
-"})();"
-"document.getElementById('verSel').onchange=function(){"
-"var v=this.value;if(!v)return;"
-"document.getElementById('url').value=v;"
-"document.getElementById('upBtn').disabled=false;"
-"var m=document.getElementById('msg');m.textContent='已选择版本';m.className='msg ok';};"
-"function checkUpdate(){"
-"var btn=document.getElementById('checkBtn'),msg=document.getElementById('msg');"
-"btn.disabled=true;msg.textContent='正在获取 README…';msg.className='msg';"
-"fetch('/check-update').then(r=>r.json()).then(j=>{"
-"if(j.ok){document.getElementById('url').value=j.url;msg.textContent='已获取最新链接';"
-"msg.className='msg ok';document.getElementById('upBtn').disabled=false;}"
-"else{msg.textContent='获取失败：'+(j.error||'未知');msg.className='msg err';}"
-"}).catch(e=>{msg.textContent='网络错误';msg.className='msg err';}).finally(()=>{btn.disabled=false;});}"
-"function otaFromUrl(){"
-"var url=document.getElementById('url').value.trim();"
-"if(!url){alert('请选择版本或输入固件链接');return;}"
-"if(!confirm('确认升级？\\n'+url))return;"
-"var btn=document.getElementById('upBtn'),bar=document.getElementById('bar1'),"
-"prog=document.getElementById('prog1'),msg=document.getElementById('msg');"
-"btn.disabled=true;bar.style.display='block';msg.textContent='正在下载并写入…';msg.className='msg';"
-"var x=new XMLHttpRequest();x.open('POST','/ota-from-url');"
-"x.timeout=180000;"
-"x.onload=function(){if(x.status===200){msg.textContent='升级成功，设备重启中…';"
-"msg.className='msg ok';prog.style.width='100%';}"
-"else{msg.textContent='失败: '+x.responseText;msg.className='msg err';btn.disabled=false;}};"
-"x.onerror=function(){msg.textContent='网络错误';msg.className='msg err';btn.disabled=false;};"
-"x.send(url);}"
-"function uploadLocal(){"
-"var f=document.getElementById('f').files[0];"
-"if(!f){alert('请先选择 .bin 固件');return;}"
-"var btn=document.getElementById('uploadBtn'),bar=document.getElementById('bar2'),"
-"prog=document.getElementById('prog2'),msg=document.getElementById('msg2');"
-"btn.disabled=true;bar.style.display='block';msg.textContent='上传中…';"
-"var x=new XMLHttpRequest();x.open('POST','/update');"
-"x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);"
-"prog.style.width=p+'%';msg.textContent='上传 '+p+'%';}};"
-"x.onload=function(){if(x.status===200){msg.textContent='升级成功，设备重启中…';}"
-"else{msg.textContent='失败: '+x.responseText;btn.disabled=false;bar.style.display='none';}};"
-"x.onerror=function(){msg.textContent='网络错误';btn.disabled=false;bar.style.display='none';};"
-"x.send(f);}"
-"</script></body></html>";
-
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
+    size_t size = index_html_end - index_html_start;
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send(req, index_html_start, size);
     return ESP_OK;
 }
 
@@ -568,14 +436,9 @@ esp_err_t wifi_manager_start_http_ota(void)
     return ESP_OK;
 }
 
-/* ============================================================
- *  WiFi 事件
- * ============================================================ */
-static void wifi_event_handler(void *arg, esp_event_base_t event_base,
-                               int32_t event_id, void *event_data)
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     (void)arg;
-
     if (event_base == WIFI_EVENT) {
         if (event_id == WIFI_EVENT_STA_START) {
             if (s_sta_config.sta.ssid[0] != 0) {
@@ -585,10 +448,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
             strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str));
             xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-            
-            // 修复重连冲突：如果是主动重新配置，忽略底层断开事件，不进入自动重连等待
             if (s_is_reconfiguring) return;
-
             if (s_sta_config.sta.ssid[0] != 0) {
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 esp_wifi_connect();
@@ -603,9 +463,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     }
 }
 
-/* ============================================================
- *  对外 API
- * ============================================================ */
 esp_err_t wifi_manager_init(void)
 {
     if (!s_wifi_event_group) {
@@ -617,7 +474,7 @@ esp_err_t wifi_manager_init(void)
         s_log_queue = xQueueCreate(32, sizeof(char *));
         if (s_log_queue) {
             s_old_vprintf = esp_log_set_vprintf(log_vprintf);
-            xTaskCreate(ws_log_task, "ws_log", 4096, NULL, 5, NULL);
+            xTaskCreate(ws_log_task, "ws_log", 8192, NULL, 5, NULL);
         }
     }
 
@@ -661,10 +518,7 @@ esp_err_t wifi_manager_apply_credentials(const char *ssid, const char *password)
     }
 
     ESP_LOGI(TAG, "应用 WiFi 配置: %s", ssid);
-    
-    // 标记正在重新配置，防止 WIFI_EVENT_STA_DISCONNECTED 触发自动重连的延迟，导致冲突
     s_is_reconfiguring = true;
-    
     nvs_save_credentials(ssid, password);
 
     memset(&s_sta_config, 0, sizeof(s_sta_config));
@@ -677,10 +531,7 @@ esp_err_t wifi_manager_apply_credentials(const char *ssid, const char *password)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &s_sta_config));
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_err_t err = esp_wifi_connect();
-    
-    // 恢复标志
     s_is_reconfiguring = false;
-    
     return err;
 }
 
@@ -742,6 +593,7 @@ esp_err_t wifi_manager_ota_from_url(const char *url)
         .crt_bundle_attach = esp_crt_bundle_attach,
         .timeout_ms = 30000,
         .keep_alive_enable = true,
+        .disable_auto_redirect = false,
     };
     esp_https_ota_config_t ota_cfg = { .http_config = &http_cfg };
 
