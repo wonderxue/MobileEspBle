@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # 打 tag 时创建 Release 需要
+  contents: write
 
 jobs:
   build:
@@ -17,7 +17,6 @@ jobs:
     container:
       image: espressif/idf:release-v5.4
     env:
-      # 让构建用当前仓库的 raw README 地址
       README_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
 
     steps:
@@ -34,7 +33,6 @@ jobs:
           else
             echo "CONFIG_README_URL=\"${README_URL}\"" >> sdkconfig.defaults
           fi
-          echo "--- 当前 README_URL ---"
           grep '^CONFIG_README_URL' sdkconfig.defaults
 
       - name: Set target
@@ -53,10 +51,7 @@ jobs:
         shell: bash
         run: |
           . $IDF_PATH/export.sh
-          # IDF v5.3+ 官方推荐：idf.py merge-bin
-          # 自动读取 sdkconfig 中的 flash_mode/freq/size 与分区表，无需手动传参
           idf.py merge-bin -o merged-flash.bin
-          echo "--- 产物 ---"
           ls -la build/esp32s3_ble_ota.bin build/merged-flash.bin
 
       - name: Upload artifacts
