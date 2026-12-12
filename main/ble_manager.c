@@ -123,10 +123,8 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 
     uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
 
-    /* ===== READ ===== */
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         char buf[32] = {0};
-
         if (uuid16 == 0xFF11) {
             const char *st = "disconnected";
             if (g_status && g_status->is_wifi_connected &&
@@ -143,27 +141,22 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         } else {
             return BLE_ATT_ERR_READ_NOT_PERMITTED;
         }
-
         if (os_mbuf_append(ctxt->om, buf, strlen(buf)) != 0) {
             return BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         return 0;
     }
 
-    /* ===== WRITE ===== */
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        /* 切换分区 */
         if (uuid16 == 0xFF21) {
             ESP_LOGW(TAG, "收到切换分区指令");
             switch_to_previous_partition();
             return 0;
         }
 
-        /* 配网 */
         char buf[128] = {0};
         uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
         if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-
         uint16_t out_len = 0;
         if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len) != 0) {
             return BLE_ATT_ERR_UNLIKELY;
@@ -187,7 +180,6 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         }
         return 0;
     }
-
     return BLE_ATT_ERR_UNLIKELY;
 }
 
@@ -195,7 +187,6 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
  *  GATT 服务表
  * ============================================================ */
 static const struct ble_gatt_svc_def g_gatt_svcs[] = {
-    /* 0xFF00 配网 */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_svc_uuid.u,
@@ -219,7 +210,6 @@ static const struct ble_gatt_svc_def g_gatt_svcs[] = {
             { 0 }
         },
     },
-    /* 0xFF10 状态 */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_status_svc_uuid.u,
@@ -237,7 +227,6 @@ static const struct ble_gatt_svc_def g_gatt_svcs[] = {
             { 0 }
         },
     },
-    /* 0xFF20 切换分区 */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_switch_svc_uuid.u,
@@ -285,7 +274,6 @@ static void start_advertising(void)
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
-
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
@@ -297,17 +285,14 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             start_advertising();
         }
         break;
-
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "BLE 已断开, reason=%d", event->disconnect.reason);
         g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         start_advertising();
         break;
-
     case BLE_GAP_EVENT_ADV_COMPLETE:
         start_advertising();
         break;
-
     default:
         break;
     }
@@ -333,21 +318,16 @@ static void on_reset(int reason)
 static void notify_task(void *arg)
 {
     (void)arg;
-
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(BLE_NOTIFY_PERIOD_MS));
-
         if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || g_noti_val_handle == 0) {
             continue;
         }
-
         g_hello_cnt++;
         char msg[32];
         snprintf(msg, sizeof(msg), "hello world %lu", (unsigned long)g_hello_cnt);
-
         struct os_mbuf *om = ble_hs_mbuf_from_flat(msg, strlen(msg));
         if (!om) continue;
-
         int rc = ble_gatts_notify_custom(g_conn_handle, g_noti_val_handle, om);
         if (rc == 0) {
             ESP_LOGI(TAG, "notify: %s", msg);
@@ -366,30 +346,29 @@ static void host_task(void *param)
 }
 
 /* ============================================================
- *  BLE OTA（esp_ota_service v0.5.x）
+ *  BLE OTA（esp_ota_service v0.5.x）—— 修正后
  * ============================================================ */
-static void ble_ota_event_handler(void *arg, esp_event_base_t base,
-                                  int32_t id, void *data)
+static void ble_ota_event_handler(const adf_event_t *event, void *ctx)
 {
-    (void)arg; (void)base; (void)id;
+    (void)ctx;
+    if (!event || !event->payload) return;
 
-    esp_ota_service_event_t *evt = (esp_ota_service_event_t *)data;
-    if (evt && evt->id == ESP_OTA_SERVICE_EVT_SESSION_END) {
-        if (evt->session_end.failed_count == 0 &&
-            evt->session_end.success_count > 0) {
-            ESP_LOGI(TAG, "BLE OTA 成功，1 秒后重启");
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            esp_restart();
-        } else {
-            ESP_LOGE(TAG, "BLE OTA 失败（failed=%d）",
-                     evt->session_end.failed_count);
-        }
+    esp_ota_service_event_t *evt = (esp_ota_service_event_t *)event->payload;
+    if (evt->id != ESP_OTA_SERVICE_EVT_SESSION_END) return;
+
+    if (evt->session_end.failed_count == 0 &&
+        evt->session_end.success_count > 0) {
+        ESP_LOGI(TAG, "BLE OTA 成功，1 秒后重启");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_restart();
+    } else {
+        ESP_LOGE(TAG, "BLE OTA 失败（failed=%d）",
+                 evt->session_end.failed_count);
     }
 }
 
 static void ble_ota_init(void)
 {
-    /* 1) 创建服务 */
     esp_ota_service_t *svc = NULL;
     esp_ota_service_cfg_t cfg = ESP_OTA_SERVICE_CFG_DEFAULT();
     if (esp_ota_service_create(&cfg, &svc) != ESP_OK) {
@@ -397,30 +376,26 @@ static void ble_ota_init(void)
         return;
     }
 
-    /* 2) 事件订阅：adf_event_subscribe_info_t */
     adf_event_subscribe_info_t sub = ADF_EVENT_SUBSCRIBE_INFO_DEFAULT();
     sub.event_id = ESP_OTA_SERVICE_EVT_SESSION_END;
     sub.handler  = ble_ota_event_handler;
-    sub.arg      = NULL;
+    /* 没有 sub.arg 字段，不要赋值 */
     if (esp_service_event_subscribe((esp_service_t *)svc, &sub) != ESP_OK) {
         ESP_LOGW(TAG, "订阅 OTA 事件失败（不影响升级本身）");
     }
 
-    /* 3) BLE source（需 CONFIG_OTA_ENABLE_BLE_SOURCE=y） */
     esp_ota_service_source_t *ble_src = NULL;
     if (esp_ota_service_source_ble_create(NULL, &ble_src) != ESP_OK) {
         ESP_LOGE(TAG, "source_ble_create 失败（检查 CONFIG_OTA_ENABLE_BLE_SOURCE）");
         return;
     }
 
-    /* 4) target */
     esp_ota_service_target_t *app_tgt = NULL;
     if (esp_ota_service_target_app_create(NULL, &app_tgt) != ESP_OK) {
         ESP_LOGE(TAG, "target_app_create 失败");
         return;
     }
 
-    /* 5) checker：单参数返回指针 */
     esp_ota_service_checker_t *app_chk =
         esp_ota_service_checker_app_create(NULL);
     if (!app_chk) {
@@ -428,7 +403,6 @@ static void ble_ota_init(void)
         return;
     }
 
-    /* 6) 组装 upgrade item（checker 是字段，不是 set API） */
     esp_ota_upgrade_item_t item = {
         .uri             = "ble://",
         .partition_label = NULL,
@@ -445,7 +419,6 @@ static void ble_ota_init(void)
         return;
     }
 
-    /* 7) 启动服务 */
     if (esp_service_start((esp_service_t *)svc) != ESP_OK) {
         ESP_LOGE(TAG, "esp_service_start 失败");
         return;
