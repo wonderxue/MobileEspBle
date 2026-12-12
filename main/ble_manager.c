@@ -1,5 +1,6 @@
 #include "ble_manager.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -20,13 +21,18 @@
 static const char *TAG = "ble_mgr";
 
 #define BLE_DEVICE_NAME      "ESP32S3_OTA"
-#define BLE_NOTIFY_PERIOD_MS 5000
+#define BLE_NOTIFY_PERIOD_MS 1000
 
-/* ---- UUID ---- */
+/* ---- 配网服务 UUID ---- */
 static const ble_uuid16_t g_svc_uuid  = BLE_UUID16_INIT(0xFF00);
 static const ble_uuid16_t g_ssid_uuid = BLE_UUID16_INIT(0xFF01);
 static const ble_uuid16_t g_pass_uuid = BLE_UUID16_INIT(0xFF02);
 static const ble_uuid16_t g_noti_uuid = BLE_UUID16_INIT(0xFF03);
+
+/* ---- 状态服务 UUID ---- */
+static const ble_uuid16_t g_status_svc_uuid  = BLE_UUID16_INIT(0xFF10);
+static const ble_uuid16_t g_status_conn_uuid = BLE_UUID16_INIT(0xFF11);
+static const ble_uuid16_t g_status_ip_uuid   = BLE_UUID16_INIT(0xFF12);
 
 /* ---- 状态 ---- */
 static uint16_t g_noti_val_handle = 0;
@@ -37,16 +43,17 @@ static char g_pass[65] = {0};
 static bool g_have_ssid = false;
 static bool g_have_pass = false;
 
-static ble_provision_cb_t g_prov_cb = NULL;
+static ble_provision_cb_t    g_prov_cb = NULL;
+static const ble_status_provider_t *g_status = NULL;
 
-/* ============================================================
- *  前置声明（关键：解决 start_advertising 引用 gap_event_cb 问题）
- * ============================================================ */
+static uint32_t g_hello_cnt = 0;
+
+/* ---- 前置声明 ---- */
 static int gap_event_cb(struct ble_gap_event *event, void *arg);
 static void start_advertising(void);
 
 /* ============================================================
- *  GATT 写回调
+ *  GATT 读写回调
  * ============================================================ */
 static void try_emit_provision(void)
 {
@@ -59,44 +66,77 @@ static void try_emit_provision(void)
 static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
-    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        return BLE_ATT_ERR_UNLIKELY;
-    }
-
-    uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
-    char buf[128] = {0};
-    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-
-    uint16_t out_len = 0;
-    if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len) != 0) {
-        return BLE_ATT_ERR_UNLIKELY;
-    }
-    buf[out_len] = '\0';
-
-    if (uuid16 == 0xFF01) {
-        strncpy(g_ssid, buf, sizeof(g_ssid) - 1);
-        g_ssid[sizeof(g_ssid) - 1] = '\0';
-        g_have_ssid = true;
-        ESP_LOGI(TAG, "收到 SSID: %s", g_ssid);
-        try_emit_provision();
-    } else if (uuid16 == 0xFF02) {
-        strncpy(g_pass, buf, sizeof(g_pass) - 1);
-        g_pass[sizeof(g_pass) - 1] = '\0';
-        g_have_pass = true;
-        ESP_LOGI(TAG, "收到密码 (len=%d)", (int)strlen(g_pass));
-        try_emit_provision();
-    } else {
-        return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
-    }
-
     (void)conn_handle;
     (void)attr_handle;
     (void)arg;
-    return 0;
+
+    uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
+
+    /* ===== READ：状态服务 ===== */
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        char buf[32] = {0};
+
+        if (uuid16 == 0xFF11) {
+            const char *st = "disconnected";
+            if (g_status && g_status->is_wifi_connected &&
+                g_status->is_wifi_connected()) {
+                st = "connected";
+            }
+            snprintf(buf, sizeof(buf), "%s", st);
+        } else if (uuid16 == 0xFF12) {
+            bool ok = false;
+            if (g_status && g_status->get_ip) {
+                ok = g_status->get_ip(buf, sizeof(buf));
+            }
+            if (!ok) snprintf(buf, sizeof(buf), "0.0.0.0");
+        } else {
+            return BLE_ATT_ERR_READ_NOT_PERMITTED;
+        }
+
+        if (os_mbuf_append(ctxt->om, buf, strlen(buf)) != 0) {
+            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        return 0;
+    }
+
+    /* ===== WRITE：配网服务 ===== */
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        char buf[128] = {0};
+        uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+
+        uint16_t out_len = 0;
+        if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len) != 0) {
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        buf[out_len] = '\0';
+
+        if (uuid16 == 0xFF01) {
+            strncpy(g_ssid, buf, sizeof(g_ssid) - 1);
+            g_ssid[sizeof(g_ssid) - 1] = '\0';
+            g_have_ssid = true;
+            ESP_LOGI(TAG, "收到 SSID: %s", g_ssid);
+            try_emit_provision();
+        } else if (uuid16 == 0xFF02) {
+            strncpy(g_pass, buf, sizeof(g_pass) - 1);
+            g_pass[sizeof(g_pass) - 1] = '\0';
+            g_have_pass = true;
+            ESP_LOGI(TAG, "收到密码 (len=%d)", (int)strlen(g_pass));
+            try_emit_provision();
+        } else {
+            return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+        }
+        return 0;
+    }
+
+    return BLE_ATT_ERR_UNLIKELY;
 }
 
+/* ============================================================
+ *  GATT 服务表
+ * ============================================================ */
 static const struct ble_gatt_svc_def g_gatt_svcs[] = {
+    /* ---- 0xFF00 配网服务 ---- */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &g_svc_uuid.u,
@@ -116,6 +156,24 @@ static const struct ble_gatt_svc_def g_gatt_svcs[] = {
                 .access_cb  = gatt_access_cb,
                 .flags      = BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &g_noti_val_handle,
+            },
+            { 0 }
+        },
+    },
+    /* ---- 0xFF10 状态服务 ---- */
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &g_status_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid      = &g_status_conn_uuid.u,
+                .access_cb = gatt_access_cb,
+                .flags     = BLE_GATT_CHR_F_READ,
+            },
+            {
+                .uuid      = &g_status_ip_uuid.u,
+                .access_cb = gatt_access_cb,
+                .flags     = BLE_GATT_CHR_F_READ,
             },
             { 0 }
         },
@@ -152,9 +210,6 @@ static void start_advertising(void)
     }
 }
 
-/* ============================================================
- *  GAP 事件
- * ============================================================ */
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
@@ -197,7 +252,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 }
 
 /* ============================================================
- *  NimBLE 回调
+ *  NimBLE 回调 & 任务
  * ============================================================ */
 static void on_sync(void)
 {
@@ -212,13 +267,9 @@ static void on_reset(int reason)
     ESP_LOGW(TAG, "BLE reset, reason=%d", reason);
 }
 
-/* ============================================================
- *  周期通知
- * ============================================================ */
 static void notify_task(void *arg)
 {
     (void)arg;
-    const char *msg = "hello world";
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(BLE_NOTIFY_PERIOD_MS));
@@ -226,6 +277,10 @@ static void notify_task(void *arg)
         if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || g_noti_val_handle == 0) {
             continue;
         }
+
+        g_hello_cnt++;
+        char msg[32];
+        snprintf(msg, sizeof(msg), "hello world %lu", (unsigned long)g_hello_cnt);
 
         struct os_mbuf *om = ble_hs_mbuf_from_flat(msg, strlen(msg));
         if (!om) continue;
@@ -239,9 +294,6 @@ static void notify_task(void *arg)
     }
 }
 
-/* ============================================================
- *  Host 任务
- * ============================================================ */
 static void host_task(void *param)
 {
     (void)param;
@@ -253,10 +305,12 @@ static void host_task(void *param)
 /* ============================================================
  *  对外 API
  * ============================================================ */
-esp_err_t ble_manager_init(ble_provision_cb_t cb)
+esp_err_t ble_manager_init(ble_provision_cb_t cb,
+                           const ble_status_provider_t *status_provider)
 {
     if (!cb) return ESP_ERR_INVALID_ARG;
     g_prov_cb = cb;
+    g_status  = status_provider;
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {

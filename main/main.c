@@ -12,7 +12,6 @@
 
 static const char *TAG = "app";
 
-/* BLE 收到完整凭据后调用 WiFi 模块 */
 static void on_provision(const char *ssid, const char *password)
 {
     ESP_LOGI(TAG, "BLE 配网回调: SSID='%s'", ssid);
@@ -22,13 +21,18 @@ static void on_provision(const char *ssid, const char *password)
     }
 }
 
+/* BLE 状态特征的数据来源 */
+static const ble_status_provider_t s_status_provider = {
+    .is_wifi_connected = wifi_manager_is_connected,
+    .get_ip            = wifi_manager_get_ip,
+};
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "===============================================");
-    ESP_LOGI(TAG, " ESP32-S3 BLE 配网 + WiFi OTA (模块化)");
+    ESP_LOGI(TAG, " ESP32-S3 BLE 配网 + WiFi OTA + 状态服务");
     ESP_LOGI(TAG, "===============================================");
 
-    // 1) NVS
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -36,7 +40,6 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    // 2) OTA 回滚检查（首次启动新固件时标记有效）
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t ota_state;
     if (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
@@ -46,9 +49,9 @@ void app_main(void)
         }
     }
 
-    // 3) 两个模块
     ESP_ERROR_CHECK(wifi_manager_init());
-    ESP_ERROR_CHECK(ble_manager_init(on_provision));
+    ESP_ERROR_CHECK(ble_manager_init(on_provision, &s_status_provider));
 
-    ESP_LOGI(TAG, "系统就绪，等待 BLE 配网...");
+    ESP_LOGI(TAG, "系统就绪");
 }
+/* ==== 文件结束 ==== */
