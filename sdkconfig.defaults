@@ -24,3 +24,10 @@ CONFIG_FREERTOS_HZ=1000
 
 # 日志等级
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# 用于 /check-update 拉取 README 的原始地址
+CONFIG_README_URL="https://raw.githubusercontent.com/wonderxue/MobileEspBle/main/README.md"
+
+# HTTPS OTA 需要证书 Bundle
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_ESP_TLS_INSECURE=n
