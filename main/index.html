@@ -95,7 +95,6 @@
             document.getElementById('page-' + tab).classList.add('active');
         }
 
-        // 带有自动重连的 WebSocket
         var ws;
         var term = document.getElementById('terminal');
 
@@ -104,10 +103,9 @@
             
             ws.onopen = function() {
                 console.log("WebSocket 已连接");
-                // 如果之前断开了，重连后加个提示
-                if(term.innerHTML.indexOf('断开') !== -1) {
-                    term.innerHTML += '<span style="color:#059669">[WebSocket 已重连]</span>\n';
-                }
+                term.innerHTML += '<span style="color:#059669">[WebSocket 已连接]</span>\n';
+                // 连上后立即请求历史缓存日志（包含开机初始化信息）
+                ws.send('__GET_HISTORY__');
             };
             
             ws.onmessage = function(e) {
@@ -117,7 +115,7 @@
             
             ws.onclose = function() {
                 term.innerHTML += '<span style="color:#dc2626">[WebSocket 已断开，正在重连...]</span>\n';
-                setTimeout(connectWebSocket, 2000); // 2 秒后重试
+                setTimeout(connectWebSocket, 2000);
             };
             
             ws.onerror = function() {
@@ -136,9 +134,6 @@
         }
 
         fetch('/info').then(r => r.text()).then(t => {
-            if(t.startsWith('esp32s3_ble_ota v')) {
-                t = t.replace('esp32s3_ble_ota v', 'esp32s3_ble_ota ');
-            }
             document.getElementById('v').textContent = t;
             loadVersions();
         }).catch(e => {
@@ -189,7 +184,7 @@
         function checkUpdate() {
             var btn = document.getElementById('checkBtn'), msg = document.getElementById('msg');
             btn.disabled = true;
-            msg.textContent = '正在通过代理获取 README…(可能需要几秒)';
+            msg.textContent = '正在通过代理获取 README…(请查看串口日志)';
             msg.className = 'msg';
             fetch('/check-update').then(r => r.json()).then(j => {
                 if(j.ok) {

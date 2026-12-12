@@ -34,13 +34,12 @@ extern const char index_html_end[]   asm("_binary_index_html_end");
 static const char *TAG = "wifi_mgr";
 
 #define WIFI_CONNECTED_BIT BIT0
-
 #define WIFI_NVS_NAMESPACE "wifi_cfg"
 #define WIFI_NVS_KEY_SSID  "ssid"
 #define WIFI_NVS_KEY_PASS  "password"
 
 #define FW_URL_FEATURE "esp32s3_ble_ota.bin"
-#define README_URL_PLACEHOLDER "<!-- OTA_FW_URL -->"
+#define README_URL_PLACEHOLDER "<!-- OTA_FW_URL_START -->"
 
 #ifndef CONFIG_README_URL
 #define CONFIG_README_URL ""
@@ -57,7 +56,11 @@ static bool               s_is_reconfiguring = false;
 static httpd_handle_t     s_http_server     = NULL;
 static char               s_ip_str[16]      = "0.0.0.0";
 
-/* ---- WebSocket 日志转发相关 ---- */
+/* ---- WebSocket 日志与历史缓存 ---- */
+#define LOG_HISTORY_SIZE 4096
+static char s_log_history[LOG_HISTORY_SIZE] = {0};
+static size_t s_log_history_len = 0;
+
 static QueueHandle_t s_log_queue = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
 
@@ -71,10 +74,24 @@ static int log_vprintf(const char *fmt, va_list ap)
 
     if (s_old_vprintf) s_old_vprintf(fmt, ap);
 
-    if (len > 0 && s_log_queue) {
-        char *copy = strdup(buf);
-        if (copy) {
-            if (xQueueSend(s_log_queue, &copy, 0) != pdPASS) free(copy);
+    if (len > 0) {
+        // 存入历史环形缓冲区
+        if (s_log_history_len + len >= LOG_HISTORY_SIZE) {
+            // 满了就丢弃前半部分，保留最新的
+            size_t keep = LOG_HISTORY_SIZE / 2;
+            memmove(s_log_history, s_log_history + (s_log_history_len - keep), keep);
+            s_log_history_len = keep;
+        }
+        memcpy(s_log_history + s_log_history_len, buf, len);
+        s_log_history_len += len;
+        s_log_history[s_log_history_len] = '\0';
+
+        // 推送到实时队列
+        if (s_log_queue) {
+            char *copy = strdup(buf);
+            if (copy) {
+                if (xQueueSend(s_log_queue, &copy, 0) != pdPASS) free(copy);
+            }
         }
     }
     return len;
@@ -116,7 +133,24 @@ static esp_err_t ws_handler(httpd_req_t *req)
     ws_pkt.len = sizeof(buf) - 1;
     esp_err_t ret = httpd_ws_recv_frame(req, &ws_pkt, ws_pkt.len);
     if (ret != ESP_OK) return ret;
-    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) httpd_ws_send_frame(req, &ws_pkt);
+
+    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
+        // 网页刚连上时发来的请求，发送历史日志
+        if (strcmp((char*)ws_pkt.payload, "__GET_HISTORY__") == 0) {
+            if (s_log_history_len > 0) {
+                httpd_ws_frame_t frame;
+                memset(&frame, 0, sizeof(frame));
+                frame.payload = (uint8_t*)s_log_history;
+                frame.len = s_log_history_len;
+                frame.type = HTTPD_WS_TYPE_TEXT;
+                httpd_ws_send_frame(req, &frame);
+            }
+            return ESP_OK;
+        }
+        
+        ESP_LOGI(TAG, "收到网页消息: %s", ws_pkt.payload);
+        httpd_ws_send_frame(req, &ws_pkt);
+    }
     return ESP_OK;
 }
 
@@ -150,14 +184,33 @@ static bool nvs_load_credentials(char *ssid, size_t ssid_len, char *pass, size_t
     return true;
 }
 
+/* ============================================================
+ *  HTTP 拉取与日志打印
+ * ============================================================ */
 static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *out_len)
 {
-    esp_http_client_config_t cfg = { .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 15000, .disable_auto_redirect = false };
+    ESP_LOGI(TAG, ">>> 正在请求 URL: %s", url);
+    
+    esp_http_client_config_t cfg = { 
+        .url = url, 
+        .crt_bundle_attach = esp_crt_bundle_attach, 
+        .timeout_ms = 15000, 
+        .disable_auto_redirect = false 
+    };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return ESP_FAIL;
+
     esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) { esp_http_client_cleanup(client); return err; }
-    esp_http_client_fetch_headers(client);
+    if (err != ESP_OK) { 
+        ESP_LOGE(TAG, ">>> 连接失败: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client); 
+        return err; 
+    }
+
+    int content_length = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    ESP_LOGI(TAG, ">>> HTTP 状态码: %d, 长度: %d", status, content_length);
+
     int total = 0;
     while (total < (int)buf_len - 1) {
         int r = esp_http_client_read(client, buf + total, buf_len - 1 - total);
@@ -166,9 +219,17 @@ static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *
     }
     buf[total] = '\0';
     if (out_len) *out_len = total;
+    
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
-    return (total > 0) ? ESP_OK : ESP_FAIL;
+    
+    if (total > 0) {
+        ESP_LOGI(TAG, ">>> 下载成功，前 300 字节内容如下:\n%.300s\n...", buf);
+        return ESP_OK;
+    } else {
+        ESP_LOGE(TAG, ">>> 下载失败，未读取到内容");
+        return ESP_FAIL;
+    }
 }
 
 static bool extract_fw_url(const char *readme, char *out, size_t out_len)
@@ -184,6 +245,8 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
             if (strstr(out, FW_URL_FEATURE)) return true;
         }
     }
+    
+    // 兜底：直接盲搜
     const char *q = readme;
     while ((q = strstr(q, "https://")) != NULL) {
         size_t n = 0;
@@ -212,9 +275,11 @@ static void check_update_task(void *arg)
         if (extract_fw_url(readme_buf, url, sizeof(url))) {
             cJSON_AddBoolToObject(root, "ok", true);
             cJSON_AddStringToObject(root, "url", url);
+            ESP_LOGI(TAG, ">>> 解析出的固件链接: %s", url);
         } else {
             cJSON_AddBoolToObject(root, "ok", false);
             cJSON_AddStringToObject(root, "error", "README 中未找到固件链接");
+            ESP_LOGE(TAG, ">>> 解析失败，未找到标记或固件名");
         }
     }
 
@@ -251,7 +316,10 @@ static void versions_task(void *arg)
         }
         free(buf);
     }
-    if (!ok) { httpd_resp_set_type(req, "application/json"); httpd_resp_sendstr(req, "{\"ok\":false,\"versions\":[]}"); }
+    if (!ok) { 
+        httpd_resp_set_type(req, "application/json"); 
+        httpd_resp_sendstr(req, "{\"ok\":false,\"versions\":[]}"); 
+    }
 
     httpd_req_async_handler_complete(req);
     vTaskDelete(NULL);
@@ -362,7 +430,14 @@ static esp_err_t info_get_handler(httpd_req_t *req)
 {
     const esp_app_desc_t *app = esp_app_get_description();
     char buf[160];
-    snprintf(buf, sizeof(buf), "%s v%s", app->project_name, app->version);
+    if (strncmp(app->version, "v", 1) == 0) {
+        snprintf(buf, sizeof(buf), "%s %s", app->project_name, app->version);
+    } else {
+        snprintf(buf, sizeof(buf), "%s v%s", app->project_name, app->version);
+    }
+    char *v_ptr = strstr(buf, " vv");
+    if (v_ptr) memmove(v_ptr + 2, v_ptr + 3, strlen(v_ptr + 3) + 1);
+
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_sendstr(req, buf);
     return ESP_OK;
