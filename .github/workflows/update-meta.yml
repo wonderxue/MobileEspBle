@@ -1,12 +1,11 @@
 name: Update OTA Metadata
 
 on:
-  # 监听 Build 工作流的完成，无论它是 push 还是 tag 触发的
   workflow_run:
     workflows: ["Build ESP32-S3 Firmware"]
     types:
       - completed
-  workflow_dispatch:   # 保留手动触发按钮作为备用
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -18,7 +17,6 @@ concurrency:
 jobs:
   update-meta:
     runs-on: ubuntu-latest
-    # 只有当 Build 成功结束时才运行
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - name: Checkout
@@ -30,7 +28,8 @@ jobs:
       - name: Update README latest link
         shell: bash
         env:
-          FW_URL: https://github.com/${{ github.repository }}/releases/latest/download/esp32s3_ble_ota.bin
+          # 加入 github.chenc.dev 加速代理
+          FW_URL: https://github.chenc.dev/https://github.com/${{ github.repository }}/releases/latest/download/esp32s3_ble_ota.bin
         run: |
           python3 - <<'PY'
           import os, re, pathlib
@@ -107,10 +106,15 @@ jobs:
               )
               if not fw:
                   continue
+              
+              # 加入 github.chenc.dev 加速代理
+              raw_url = fw['browser_download_url']
+              proxy_url = f"https://github.chenc.dev/{raw_url}"
+
               versions.append({
                   'version':    r['tag_name'],
                   'date':       r.get('published_at', '')[:10],
-                  'url':        fw['browser_download_url'],
+                  'url':        proxy_url, # 这里使用了加速链接
                   'prerelease': r.get('prerelease', False),
                   'size':       fw.get('size', 0),
               })

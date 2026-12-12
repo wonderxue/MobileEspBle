@@ -29,8 +29,9 @@ jobs:
     container:
       image: espressif/idf:release-v5.4
     env:
-      README_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
-      VERSIONS_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/versions.json
+      # 这里加入了 github.chenc.dev 加速代理，解决国内设备拉取 README 和 JSON 慢的问题
+      README_URL: https://github.chenc.dev/https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
+      VERSIONS_URL: https://github.chenc.dev/https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/versions.json
 
     steps:
       - name: Checkout

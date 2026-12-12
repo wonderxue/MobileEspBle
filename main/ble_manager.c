@@ -5,6 +5,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 
 #include "esp_log.h"
 #include "esp_err.h"
@@ -55,6 +56,13 @@ static const ble_uuid16_t g_switch_chr_uuid = BLE_UUID16_INIT(0xFF21);
 static uint16_t g_noti_val_handle = 0;
 static uint16_t g_conn_handle     = BLE_HS_CONN_HANDLE_NONE;
 
+/* 异步配网队列 */
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} prov_data_t;
+static QueueHandle_t g_prov_queue = NULL;
+
 static char g_ssid[33] = {0};
 static char g_pass[65] = {0};
 static bool g_have_ssid = false;
@@ -67,6 +75,39 @@ static uint32_t g_hello_cnt = 0;
 /* ---- 前置声明 ---- */
 static int gap_event_cb(struct ble_gap_event *event, void *arg);
 static void start_advertising(void);
+
+/* ============================================================
+ *  异步配网任务（防止阻塞 BLE 协议栈）
+ * ============================================================ */
+static void prov_task(void *arg)
+{
+    prov_data_t data;
+    while (1) {
+        if (xQueueReceive(g_prov_queue, &data, portMAX_DELAY) == pdPASS) {
+            ESP_LOGI(TAG, "异步处理配网请求: %s", data.ssid);
+            if (g_prov_cb) {
+                g_prov_cb(data.ssid, data.pass);
+            }
+        }
+    }
+}
+
+static void try_emit_provision(void)
+{
+    if (g_have_ssid && g_have_pass && g_prov_queue) {
+        prov_data_t data;
+        strncpy(data.ssid, g_ssid, sizeof(data.ssid) - 1);
+        strncpy(data.pass, g_pass, sizeof(data.pass) - 1);
+        
+        // 发送后立刻清空标志，防止第二次配网带上旧数据
+        g_have_ssid = false;
+        g_have_pass = false;
+        g_ssid[0] = '\0';
+        g_pass[0] = '\0';
+
+        xQueueSend(g_prov_queue, &data, 0);
+    }
+}
 
 /* ============================================================
  *  切换到另一个 OTA 分区
@@ -107,13 +148,6 @@ static void switch_to_previous_partition(void)
 /* ============================================================
  *  GATT 读写回调
  * ============================================================ */
-static void try_emit_provision(void)
-{
-    if (g_have_ssid && g_have_pass && g_prov_cb) {
-        g_prov_cb(g_ssid, g_pass);
-    }
-}
-
 static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -127,16 +161,11 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         char buf[32] = {0};
         if (uuid16 == 0xFF11) {
             const char *st = "disconnected";
-            if (g_status && g_status->is_wifi_connected &&
-                g_status->is_wifi_connected()) {
-                st = "connected";
-            }
+            if (g_status && g_status->is_wifi_connected && g_status->is_wifi_connected()) st = "connected";
             snprintf(buf, sizeof(buf), "%s", st);
         } else if (uuid16 == 0xFF12) {
             bool ok = false;
-            if (g_status && g_status->get_ip) {
-                ok = g_status->get_ip(buf, sizeof(buf));
-            }
+            if (g_status && g_status->get_ip) ok = g_status->get_ip(buf, sizeof(buf));
             if (!ok) snprintf(buf, sizeof(buf), "0.0.0.0");
         } else {
             return BLE_ATT_ERR_READ_NOT_PERMITTED;
@@ -246,7 +275,7 @@ static const struct ble_gatt_svc_def g_gatt_svcs[] = {
 };
 
 /* ============================================================
- *  广播 / GAP（加入 0x8018 UUID）
+ *  广播 / GAP
  * ============================================================ */
 static void start_advertising(void)
 {
@@ -256,7 +285,6 @@ static void start_advertising(void)
     fields.name_len = strlen(BLE_DEVICE_NAME);
     fields.name_is_complete = 1;
 
-    /* 广播 OTA 服务的 16-bit UUID (0x8018) 方便扫描 */
     static const ble_uuid16_t ota_uuid = BLE_UUID16_INIT(0x8018);
     fields.uuids16 = &ota_uuid;
     fields.num_uuids16 = 1;
@@ -364,7 +392,7 @@ static void host_task(void *param)
 }
 
 /* ============================================================
- *  BLE OTA（含详细日志排查）
+ *  BLE OTA（esp_ota_service v0.5.x）
  * ============================================================ */
 static void ble_ota_event_handler(const adf_event_t *event, void *ctx)
 {
@@ -456,6 +484,14 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
     if (!cb) return ESP_ERR_INVALID_ARG;
     g_prov_cb = cb;
     g_status  = status_provider;
+
+    /* 创建配网数据队列和异步处理任务 */
+    if (!g_prov_queue) {
+        g_prov_queue = xQueueCreate(2, sizeof(prov_data_t));
+        if (g_prov_queue) {
+            xTaskCreate(prov_task, "prov_task", 4096, NULL, 5, NULL);
+        }
+    }
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {

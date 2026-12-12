@@ -49,6 +49,7 @@ static EventGroupHandle_t s_wifi_event_group = NULL;
 static wifi_config_t      s_sta_config;
 static wifi_config_t      s_last_config;
 static bool               s_has_last_config = false;
+static bool               s_is_reconfiguring = false; // 防重连冲突标志位
 static httpd_handle_t     s_http_server     = NULL;
 static char               s_ip_str[16]      = "0.0.0.0";
 
@@ -108,28 +109,22 @@ static void ws_log_task(void *arg)
     }
 }
 
-/* ---- WebSocket Handler ---- */
+// WebSocket Handler
 static esp_err_t ws_handler(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {
-        // 客户端刚连接
         return ESP_OK;
     }
-
     httpd_ws_frame_t ws_pkt;
     uint8_t buf[128] = {0};
     ws_pkt.payload = buf;
     ws_pkt.len = sizeof(buf) - 1;
 
     esp_err_t ret = httpd_ws_recv_frame(req, &ws_pkt, ws_pkt.len);
-    if (ret != ESP_OK) {
-        return ret;
-    }
+    if (ret != ESP_OK) return ret;
 
     if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
         ESP_LOGI(TAG, "收到网页消息: %s", ws_pkt.payload);
-        // 可以在这里把网页发来的指令交给串口或其他逻辑
-        // 这里演示回显
         httpd_ws_send_frame(req, &ws_pkt); 
     }
     return ESP_OK;
@@ -143,7 +138,6 @@ static esp_err_t nvs_save_credentials(const char *ssid, const char *password)
     nvs_handle_t h;
     esp_err_t err = nvs_open(WIFI_NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
-
     err = nvs_set_str(h, WIFI_NVS_KEY_SSID, ssid);
     if (err == ESP_OK) err = nvs_set_str(h, WIFI_NVS_KEY_PASS, password ? password : "");
     if (err == ESP_OK) err = nvs_commit(h);
@@ -151,8 +145,7 @@ static esp_err_t nvs_save_credentials(const char *ssid, const char *password)
     return err;
 }
 
-static bool nvs_load_credentials(char *ssid, size_t ssid_len,
-                                 char *pass, size_t pass_len)
+static bool nvs_load_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
 {
     nvs_handle_t h;
     if (nvs_open(WIFI_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
@@ -171,24 +164,16 @@ static bool nvs_load_credentials(char *ssid, size_t ssid_len,
 }
 
 /* ============================================================
- *  HTTP 客户端
+ *  HTTP 客户端与解析
  * ============================================================ */
-static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len,
-                               int *out_len)
+static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *out_len)
 {
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 15000,
-    };
+    esp_http_client_config_t cfg = { .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 15000 };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return ESP_FAIL;
 
     esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-        esp_http_client_cleanup(client);
-        return err;
-    }
+    if (err != ESP_OK) { esp_http_client_cleanup(client); return err; }
 
     esp_http_client_fetch_headers(client);
     int total = 0;
@@ -205,9 +190,6 @@ static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len,
     return (total > 0) ? ESP_OK : ESP_FAIL;
 }
 
-/* ============================================================
- *  README 解析
- * ============================================================ */
 static bool extract_fw_url(const char *readme, char *out, size_t out_len)
 {
     const char *p = strstr(readme, README_URL_PLACEHOLDER);
@@ -216,20 +198,17 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
         while (*p == ' ' || *p == '\n' || *p == '\r') p++;
         if (strncmp(p, "https://", 8) == 0) {
             size_t n = 0;
-            while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' &&
-                   p[n] != ')' && p[n] != ']' && p[n] != '"' && n < out_len - 1) {
+            while (p[n] && p[n] != ' ' && p[n] != '\n' && p[n] != '\r' && p[n] != ')' && p[n] != ']' && p[n] != '"' && n < out_len - 1) {
                 out[n] = p[n]; n++;
             }
             out[n] = '\0';
             if (strstr(out, FW_URL_FEATURE)) return true;
         }
     }
-
     const char *q = readme;
     while ((q = strstr(q, "https://")) != NULL) {
         size_t n = 0;
-        while (q[n] && q[n] != ' ' && q[n] != '\n' && q[n] != '\r' &&
-               q[n] != ')' && q[n] != ']' && q[n] != '"' && n < out_len - 1) {
+        while (q[n] && q[n] != ' ' && q[n] != '\n' && q[n] != '\r' && q[n] != ')' && q[n] != ']' && q[n] != '"' && n < out_len - 1) {
             out[n] = q[n]; n++;
         }
         out[n] = '\0';
@@ -278,10 +257,7 @@ static void check_update_task(void *arg)
 static esp_err_t check_update_get_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
-    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
     xTaskCreate(check_update_task, "check_fw", 8192, copy, 5, NULL);
     return ESP_OK;
 }
@@ -302,11 +278,7 @@ static void versions_task(void *arg)
         }
         free(buf);
     }
-
-    if (!ok) {
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_sendstr(req, "{\"ok\":false,\"versions\":[]}");
-    }
+    if (!ok) { httpd_resp_set_type(req, "application/json"); httpd_resp_sendstr(req, "{\"ok\":false,\"versions\":[]}"); }
 
     httpd_req_async_handler_complete(req);
     vTaskDelete(NULL);
@@ -315,10 +287,7 @@ static void versions_task(void *arg)
 static esp_err_t versions_get_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
-    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
     xTaskCreate(versions_task, "versions", 8192, copy, 5, NULL);
     return ESP_OK;
 }
@@ -338,24 +307,17 @@ static void ota_from_url_task(void *arg)
 
     ESP_LOGI(TAG, "OTA from URL: %s", url);
 
-    esp_http_client_config_t http_cfg = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 30000,
-        .keep_alive_enable = true,
-    };
+    esp_http_client_config_t http_cfg = { .url = url, .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 30000, .keep_alive_enable = true };
     esp_https_ota_config_t ota_cfg = { .http_config = &http_cfg };
 
-    esp_err_t err = esp_https_ota(&ota_cfg);
-    if (err == ESP_OK) {
+    if (esp_https_ota(&ota_cfg) == ESP_OK) {
         httpd_resp_sendstr(req, "OK");
         vTaskDelay(pdMS_TO_TICKS(800));
         esp_restart();
     } else {
-        ESP_LOGE(TAG, "esp_https_ota failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "esp_https_ota failed");
         httpd_resp_sendstr(req, "ota failed");
     }
-
     httpd_req_async_handler_complete(req);
     vTaskDelete(NULL);
 }
@@ -363,16 +325,13 @@ static void ota_from_url_task(void *arg)
 static esp_err_t ota_from_url_post_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
-    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
     xTaskCreate(ota_from_url_task, "ota_url", 8192, copy, 5, NULL);
     return ESP_OK;
 }
 
 /* ============================================================
- *  Web UI（带侧边栏 + 串口日志）
+ *  Web UI（完整侧边栏 + 串口日志）
  * ============================================================ */
 static const char *INDEX_HTML =
 "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -401,24 +360,19 @@ static const char *INDEX_HTML =
 ".bar>div{height:100%;width:0;background:linear-gradient(90deg,#6366f1,#8b5cf6);transition:width .2s}"
 ".msg{font-size:.82rem;color:#6b7280;min-height:1.1em;margin-top:.4rem}"
 ".msg.ok{color:#059669}.msg.err{color:#dc2626}"
-/* 串口终端样式 */
 "#terminal{background:#1e1e1e;color:#d4d4d4;font-family:monospace;font-size:.85rem;padding:1rem;border-radius:8px;height:60vh;overflow-y:auto;white-space:pre-wrap;margin-bottom:1rem;border:1px solid #333}"
 ".input-group{display:flex;gap:.5rem;max-width:800px}"
 ".input-group input{flex:1;margin:0}"
 ".input-group button{width:auto;margin:0;padding:0 1.5rem}"
 "</style></head><body>"
 
-/* 侧边栏 */
 "<aside class='sidebar'>"
 "<h2>ESP32 工具箱</h2>"
 "<div class='menu-item active' onclick='switchTab(\"ota\")'>网络 OTA 升级</div>"
 "<div class='menu-item' onclick='switchTab(\"log\")'>串口日志监控</div>"
 "</aside>"
 
-/* 主体内容区 */
 "<main style='flex:1;overflow:hidden;'>"
-
-/* Tab 1: OTA */
 "<div id='page-ota' class='content active'>"
 "<h1>网络 OTA 升级</h1>"
 "<p style='color:#6b7280;font-size:.85rem;margin-bottom:1rem'>当前固件：<b id='v'>加载中…</b></p>"
@@ -442,7 +396,6 @@ static const char *INDEX_HTML =
 "</div>"
 "</div>"
 
-/* Tab 2: 串口终端 */
 "<div id='page-log' class='content'>"
 "<h1>串口实时日志</h1>"
 "<div id='terminal'></div>"
@@ -451,11 +404,9 @@ static const char *INDEX_HTML =
 "<button onclick='sendCmd()'>发送</button>"
 "</div>"
 "</div>"
-
 "</main>"
 
 "<script>"
-/* ---- Tab 切换 ---- */
 "function switchTab(tab){"
 "document.querySelectorAll('.menu-item').forEach(el=>el.classList.remove('active'));"
 "document.querySelectorAll('.content').forEach(el=>el.classList.remove('active'));"
@@ -463,7 +414,6 @@ static const char *INDEX_HTML =
 "document.getElementById('page-'+tab).classList.add('active');"
 "}"
 
-/* ---- WebSocket 连接 ---- */
 "var ws = new WebSocket('ws://' + location.host + '/ws');"
 "var term = document.getElementById('terminal');"
 "ws.onmessage = function(e) {"
@@ -480,7 +430,6 @@ static const char *INDEX_HTML =
 "input.value='';"
 "}}"
 
-/* ---- 原有 OTA 逻辑 ---- */
 "fetch('/info').then(r=>r.text()).then(t=>document.getElementById('v').textContent=t);"
 "(function loadVersions(){"
 "var sel=document.getElementById('verSel');"
@@ -534,9 +483,6 @@ static const char *INDEX_HTML =
 "x.send(f);}"
 "</script></body></html>";
 
-/* ============================================================
- *  基础 handlers
- * ============================================================ */
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -608,15 +554,7 @@ esp_err_t wifi_manager_start_http_ota(void)
     httpd_uri_t check_uri     = {.uri = "/check-update", .method = HTTP_GET,  .handler = check_update_get_handler};
     httpd_uri_t versions_uri  = {.uri = "/versions",     .method = HTTP_GET,  .handler = versions_get_handler};
     httpd_uri_t ota_url_uri   = {.uri = "/ota-from-url", .method = HTTP_POST, .handler = ota_from_url_post_handler};
-    
-    // 注册 WebSocket
-    httpd_uri_t ws_uri = {
-        .uri = "/ws",
-        .method = HTTP_GET,
-        .handler = ws_handler,
-        .user_ctx = NULL,
-        .is_websocket = true
-    };
+    httpd_uri_t ws_uri        = {.uri = "/ws",           .method = HTTP_GET,  .handler = ws_handler, .is_websocket = true};
 
     httpd_register_uri_handler(s_http_server, &root_uri);
     httpd_register_uri_handler(s_http_server, &info_uri);
@@ -626,7 +564,7 @@ esp_err_t wifi_manager_start_http_ota(void)
     httpd_register_uri_handler(s_http_server, &ota_url_uri);
     httpd_register_uri_handler(s_http_server, &ws_uri);
 
-    ESP_LOGI(TAG, "HTTP OTA / WebSocket 已启动");
+    ESP_LOGI(TAG, "HTTP OTA 与 WebSocket 终端已启动");
     return ESP_OK;
 }
 
@@ -647,6 +585,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
             strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str));
             xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+            
+            // 修复重连冲突：如果是主动重新配置，忽略底层断开事件，不进入自动重连等待
+            if (s_is_reconfiguring) return;
+
             if (s_sta_config.sta.ssid[0] != 0) {
                 vTaskDelay(pdMS_TO_TICKS(2000));
                 esp_wifi_connect();
@@ -671,7 +613,6 @@ esp_err_t wifi_manager_init(void)
         if (!s_wifi_event_group) return ESP_ERR_NO_MEM;
     }
 
-    // 初始化日志队列和重定向
     if (!s_log_queue) {
         s_log_queue = xQueueCreate(32, sizeof(char *));
         if (s_log_queue) {
@@ -687,10 +628,8 @@ esp_err_t wifi_manager_init(void)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
     char ssid[33] = {0}, pass[65] = {0};
     if (nvs_load_credentials(ssid, sizeof(ssid), pass, sizeof(pass))) {
@@ -721,6 +660,11 @@ esp_err_t wifi_manager_apply_credentials(const char *ssid, const char *password)
         return ESP_OK;
     }
 
+    ESP_LOGI(TAG, "应用 WiFi 配置: %s", ssid);
+    
+    // 标记正在重新配置，防止 WIFI_EVENT_STA_DISCONNECTED 触发自动重连的延迟，导致冲突
+    s_is_reconfiguring = true;
+    
     nvs_save_credentials(ssid, password);
 
     memset(&s_sta_config, 0, sizeof(s_sta_config));
@@ -729,11 +673,15 @@ esp_err_t wifi_manager_apply_credentials(const char *ssid, const char *password)
     s_sta_config.sta.threshold.authmode = strlen(password) > 0 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     s_last_config = s_sta_config; s_has_last_config = true;
 
-    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(200));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &s_sta_config));
-    return esp_wifi_connect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_err_t err = esp_wifi_connect();
+    
+    // 恢复标志
+    s_is_reconfiguring = false;
+    
+    return err;
 }
 
 esp_err_t wifi_manager_erase_credentials(void)
@@ -806,3 +754,4 @@ esp_err_t wifi_manager_ota_from_url(const char *url)
     }
     return err;
 }
+/* ==== 文件结束 ==== */
