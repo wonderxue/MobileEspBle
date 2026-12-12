@@ -61,6 +61,10 @@ static size_t s_ws_buf_len = 0;
 static SemaphoreHandle_t s_ws_buf_mutex = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
 
+// 用于检查更新和版本的静态缓冲区，避免反复 malloc 造成内存碎片或爆栈
+static char s_readme_buf[8192];
+static char s_versions_buf[16384];
+
 static bool is_important_log(const char *log_str)
 {
     if (strstr(log_str, "E (") || strstr(log_str, "W (")) return true;
@@ -226,7 +230,7 @@ static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *
     esp_http_client_config_t cfg = { 
         .url = url, 
         .crt_bundle_attach = esp_crt_bundle_attach, 
-        .timeout_ms = 10000, // 缩短超时，防止长时间阻塞
+        .timeout_ms = 15000, 
         .disable_auto_redirect = false,
         .event_handler = http_event_handler,
         .user_data = &resp
@@ -275,18 +279,17 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
 static void check_update_task(void *arg)
 {
     httpd_req_t *req = (httpd_req_t *)arg;
-    static char readme_buf[8192];
     cJSON *root = cJSON_CreateObject();
 
     if (!CONFIG_README_URL[0]) {
         cJSON_AddBoolToObject(root, "ok", false);
         cJSON_AddStringToObject(root, "error", "未配置 README_URL");
-    } else if (http_get_text(CONFIG_README_URL, readme_buf, sizeof(readme_buf), NULL) != ESP_OK) {
+    } else if (http_get_text(CONFIG_README_URL, s_readme_buf, sizeof(s_readme_buf), NULL) != ESP_OK) {
         cJSON_AddBoolToObject(root, "ok", false);
         cJSON_AddStringToObject(root, "error", "无法获取 README");
     } else {
         char url[256] = {0};
-        if (extract_fw_url(readme_buf, url, sizeof(url))) {
+        if (extract_fw_url(s_readme_buf, url, sizeof(url))) {
             cJSON_AddBoolToObject(root, "ok", true);
             cJSON_AddStringToObject(root, "url", url);
             ESP_LOGI(TAG, ">>> 解析出的固件链接: %s", url);
@@ -309,25 +312,22 @@ static esp_err_t check_update_get_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
-    xTaskCreate(check_update_task, "check_fw", 8192, copy, 5, NULL);
+    // 加大栈空间到 10240
+    xTaskCreate(check_update_task, "check_fw", 10240, copy, 5, NULL);
     return ESP_OK;
 }
 
 static void versions_task(void *arg)
 {
     httpd_req_t *req = (httpd_req_t *)arg;
-    char *buf = malloc(16384);
     bool ok = false;
 
-    if (buf) {
-        if (CONFIG_VERSIONS_URL[0]) {
-            if (http_get_text(CONFIG_VERSIONS_URL, buf, 16384, NULL) == ESP_OK) {
-                httpd_resp_set_type(req, "application/json");
-                httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
-                ok = true;
-            }
+    if (CONFIG_VERSIONS_URL[0]) {
+        if (http_get_text(CONFIG_VERSIONS_URL, s_versions_buf, sizeof(s_versions_buf), NULL) == ESP_OK) {
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, s_versions_buf, HTTPD_RESP_USE_STRLEN);
+            ok = true;
         }
-        free(buf);
     }
     if (!ok) { 
         httpd_resp_set_type(req, "application/json"); 
@@ -342,7 +342,8 @@ static esp_err_t versions_get_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
-    xTaskCreate(versions_task, "versions", 8192, copy, 5, NULL);
+    // 加大栈空间到 10240
+    xTaskCreate(versions_task, "versions", 10240, copy, 5, NULL);
     return ESP_OK;
 }
 
@@ -424,7 +425,8 @@ static esp_err_t ota_from_url_post_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
-    xTaskCreate(ota_from_url_task, "ota_url", 8192, copy, 5, NULL);
+    // 加大 OTA 任务的栈空间到 12288，防止 TLS 下载爆栈
+    xTaskCreate(ota_from_url_task, "ota_url", 12288, copy, 5, NULL);
     return ESP_OK;
 }
 
@@ -498,7 +500,6 @@ esp_err_t wifi_manager_start_http_ota(void)
     cfg.lru_purge_enable  = true;
     cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 30;
-    // 增加最大并发 socket 数量，防止网页疯狂重连导致端口耗尽
     cfg.max_open_sockets  = 10; 
 
     if (httpd_start(&s_http_server, &cfg) != ESP_OK) { s_http_server = NULL; return ESP_FAIL; }
@@ -561,7 +562,8 @@ esp_err_t wifi_manager_init(void)
         s_ws_buf_mutex = xSemaphoreCreateMutex();
         if (s_ws_buf_mutex) {
             s_old_vprintf = esp_log_set_vprintf(log_vprintf);
-            xTaskCreate(ws_log_task, "ws_log", 8192, NULL, 5, NULL);
+            // 加大 WebSocket 发送任务的栈
+            xTaskCreate(ws_log_task, "ws_log", 10240, NULL, 5, NULL);
         }
     }
 
@@ -659,12 +661,11 @@ esp_err_t wifi_manager_fetch_fw_url(char *out_url, size_t len)
     if (!wifi_manager_is_connected()) return ESP_ERR_INVALID_STATE;
     if (!CONFIG_README_URL[0]) return ESP_ERR_INVALID_STATE;
 
-    static char readme_buf[8192];
-    if (http_get_text(CONFIG_README_URL, readme_buf, sizeof(readme_buf), NULL) != ESP_OK) {
+    if (http_get_text(CONFIG_README_URL, s_readme_buf, sizeof(s_readme_buf), NULL) != ESP_OK) {
         return ESP_FAIL;
     }
 
-    if (!extract_fw_url(readme_buf, out_url, len)) {
+    if (!extract_fw_url(s_readme_buf, out_url, len)) {
         return ESP_ERR_NOT_FOUND;
     }
     return ESP_OK;
