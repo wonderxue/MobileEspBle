@@ -21,7 +21,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
-/* -------- BLE OTA（esp_ota_service v0.5.x） -------- */
+/* -------- esp_service / esp_ota_service -------- */
 #include "esp_service.h"
 #include "esp_ota_service.h"
 #include "esp_ota_service_source.h"
@@ -366,16 +366,15 @@ static void host_task(void *param)
 }
 
 /* ============================================================
- *  BLE OTA（修正版 —— esp_ota_service v0.5.x）
+ *  BLE OTA（esp_ota_service v0.5.x）
  * ============================================================ */
 static void ble_ota_event_handler(void *arg, esp_event_base_t base,
                                   int32_t id, void *data)
 {
-    (void)arg;
-    (void)base;
+    (void)arg; (void)base; (void)id;
 
-    if (id == ESP_OTA_SERVICE_EVT_SESSION_END) {
-        esp_ota_service_event_t *evt = (esp_ota_service_event_t *)data;
+    esp_ota_service_event_t *evt = (esp_ota_service_event_t *)data;
+    if (evt && evt->id == ESP_OTA_SERVICE_EVT_SESSION_END) {
         if (evt->session_end.failed_count == 0 &&
             evt->session_end.success_count > 0) {
             ESP_LOGI(TAG, "BLE OTA 成功，1 秒后重启");
@@ -398,40 +397,41 @@ static void ble_ota_init(void)
         return;
     }
 
-    /* 2) 订阅事件（用 esp_service_event_subscribe，而不是 esp_event_handler_register） */
-    esp_service_event_sub_t sub = {
-        .event_base    = ESP_OTA_SERVICE_EVENT,
-        .event_id      = ESP_EVENT_ANY_ID,
-        .event_handler = ble_ota_event_handler,
-        .args          = NULL,
-    };
+    /* 2) 事件订阅：adf_event_subscribe_info_t */
+    adf_event_subscribe_info_t sub = ADF_EVENT_SUBSCRIBE_INFO_DEFAULT();
+    sub.event_id = ESP_OTA_SERVICE_EVT_SESSION_END;
+    sub.handler  = ble_ota_event_handler;
+    sub.arg      = NULL;
     if (esp_service_event_subscribe((esp_service_t *)svc, &sub) != ESP_OK) {
-        ESP_LOGW(TAG, "订阅 OTA 事件失败（不影响升级，只是收不到成功事件）");
+        ESP_LOGW(TAG, "订阅 OTA 事件失败（不影响升级本身）");
     }
 
-    /* 3) 创建 source / target / checker */
+    /* 3) BLE source（需 CONFIG_OTA_ENABLE_BLE_SOURCE=y） */
     esp_ota_service_source_t *ble_src = NULL;
     if (esp_ota_service_source_ble_create(NULL, &ble_src) != ESP_OK) {
-        ESP_LOGE(TAG, "source_ble_create 失败");
+        ESP_LOGE(TAG, "source_ble_create 失败（检查 CONFIG_OTA_ENABLE_BLE_SOURCE）");
         return;
     }
 
+    /* 4) target */
     esp_ota_service_target_t *app_tgt = NULL;
     if (esp_ota_service_target_app_create(NULL, &app_tgt) != ESP_OK) {
         ESP_LOGE(TAG, "target_app_create 失败");
         return;
     }
 
-    esp_ota_service_checker_t *app_chk = NULL;
-    if (esp_ota_service_checker_app_create(NULL, &app_chk) != ESP_OK) {
+    /* 5) checker：单参数返回指针 */
+    esp_ota_service_checker_t *app_chk =
+        esp_ota_service_checker_app_create(NULL);
+    if (!app_chk) {
         ESP_LOGE(TAG, "checker_app_create 失败");
         return;
     }
 
-    /* 4) checker 放进 upgrade item（没有 set_checker API） */
+    /* 6) 组装 upgrade item（checker 是字段，不是 set API） */
     esp_ota_upgrade_item_t item = {
         .uri             = "ble://",
-        .partition_label = NULL,      /* NULL = 自动选下一个 OTA 槽 */
+        .partition_label = NULL,
         .source          = ble_src,
         .target          = app_tgt,
         .checker         = app_chk,
@@ -440,17 +440,14 @@ static void ble_ota_init(void)
         .resumable       = false,
     };
 
-    /* 5) 设置升级列表 */
-    esp_err_t err = esp_ota_service_set_upgrade_list(svc, &item, 1);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "set_upgrade_list 失败: %s", esp_err_to_name(err));
+    if (esp_ota_service_set_upgrade_list(svc, &item, 1) != ESP_OK) {
+        ESP_LOGE(TAG, "set_upgrade_list 失败");
         return;
     }
 
-    /* 6) 启动（用 esp_service_start） */
-    err = esp_service_start((esp_service_t *)svc);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_service_start 失败: %s", esp_err_to_name(err));
+    /* 7) 启动服务 */
+    if (esp_service_start((esp_service_t *)svc) != ESP_OK) {
+        ESP_LOGE(TAG, "esp_service_start 失败");
         return;
     }
 

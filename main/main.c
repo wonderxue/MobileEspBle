@@ -50,7 +50,7 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(wifi_manager_init());
-    ESP_ERROR_CHECK(ble_manager_init(on_provision, &s_status_provider));
+    ESP_ER=ROR_CHECK(ble_manager_init(on_provision, &s_status_provider));
 
     ESP_LOGI(TAG, "系统就绪");
 }

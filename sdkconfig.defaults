@@ -1,33 +1,39 @@
+# ---- Target ----
 CONFIG_IDF_TARGET="esp32s3"
 
-# Flash: 4MB, 支持 OTA
+# ---- Flash ----
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 
-# 自定义分区表
+# ---- Custom partition table ----
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
-# 蓝牙 NimBLE
+# ---- NimBLE ----
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
 
-# HTTP Server
+# ---- HTTP server ----
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=512
 
-# FreeRTOS tick
+# ---- FreeRTOS ----
 CONFIG_FREERTOS_HZ=1000
 
-# 日志等级
+# ---- Log ----
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
-# 用于 /check-update 拉取 README 的原始地址
-CONFIG_README_URL="https://raw.githubusercontent.com/wonderxue/MobileEspBle/main/README.md"
-
-# HTTPS OTA 需要证书 Bundle
+# ---- TLS certificate bundle ----
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
-CONFIG_ESP_TLS_INSECURE=n
+
+# ---- esp_ota_service: 启用 BLE source（关键！不加此选项 source_ble 不会被编译） ----
+CONFIG_OTA_ENABLE_BLE_SOURCE=y
+
+# ---- 可选：强制版本号递增检查，防止降级 ----
+CONFIG_OTA_FORCE_VERSION_CHECK=y
+
+# ---- 自定义配置项（在 main/Kconfig.projbuild 中声明） ----
+CONFIG_README_URL=""

@@ -27,6 +27,7 @@ idf_component_register(
         bt
         esp_timer
         json
-        mbedtls              # ← 新增：修复 esp_crt_bundle.h 找不到
+        mbedtls              # 修复 esp_crt_bundle.h 找不到
+        esp_service          # esp_ota_service 事件订阅所需
         ${DRIVER_REQUIRES}
 )

@@ -7,6 +7,6 @@ menu "App Configuration"
             URL of the raw README.md containing the OTA firmware link.
             GitHub Actions injects this value at build time.
             Example:
-              https://raw.githubusercontent.com/your-org/your-repo/main/README.md
+              https://raw.githubusercontent.com/wonderxue/MobileEspBle/main/README.md
 
 endmenu
