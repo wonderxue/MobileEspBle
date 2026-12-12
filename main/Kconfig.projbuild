@@ -1,0 +1,12 @@
+menu "App Configuration"
+
+    config README_URL
+        string "README raw URL for OTA check-update"
+        default ""
+        help
+            URL of the raw README.md containing the OTA firmware link.
+            GitHub Actions injects this value at build time.
+            Example:
+              https://raw.githubusercontent.com/your-org/your-repo/main/README.md
+
+endmenu
