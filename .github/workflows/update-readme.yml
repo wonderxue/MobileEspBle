@@ -1,8 +1,10 @@
 name: Update OTA Link in README
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - 'README.md'          # 自己推送 README 不触发自己
   workflow_dispatch:
 
 permissions:
@@ -12,10 +14,9 @@ jobs:
   update-readme:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout default branch
+      - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Update README
@@ -31,12 +32,9 @@ jobs:
           readme      = pathlib.Path("README.md")
 
           if not readme.exists():
-              print("README.md 不存在，创建基础文件")
               readme.write_text("# Project\n\n" + placeholder + "\n", encoding="utf-8")
 
           text = readme.read_text(encoding="utf-8")
-
-          # 替换 placeholder 之后连续的非空行（遇到空行或 ## 标题停止）
           block   = f"{placeholder}\n\n**最新固件：** [esp32s3_ble_ota.bin]({fw_url})"
           pattern = re.compile(re.escape(placeholder) + r"(?:\n(?!\n|#)[^\n]*)*")
 
@@ -49,7 +47,6 @@ jobs:
 
           readme.write_text(text, encoding="utf-8")
           print("README 已更新")
-          print("--- 更新后的 OTA 段 ---")
           print(block)
           EOF
 
@@ -62,6 +59,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "README 无变化，跳过提交"
           else
-            git commit -m "docs: update OTA firmware link"
+            git commit -m "docs: update OTA firmware link [skip ci]"
             git push
           fi
