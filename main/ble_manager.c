@@ -40,13 +40,18 @@ static bool g_have_pass = false;
 static ble_provision_cb_t g_prov_cb = NULL;
 
 /* ============================================================
+ *  前置声明（关键：解决 start_advertising 引用 gap_event_cb 问题）
+ * ============================================================ */
+static int gap_event_cb(struct ble_gap_event *event, void *arg);
+static void start_advertising(void);
+
+/* ============================================================
  *  GATT 写回调
  * ============================================================ */
 static void try_emit_provision(void)
 {
     if (g_have_ssid && g_have_pass && g_prov_cb) {
-        ESP_LOGI(TAG, "回调配网: SSID='%s' (pwd len=%d)",
-                 g_ssid, (int)strlen(g_pass));
+        ESP_LOGI(TAG, "回调配网: SSID='%s'", g_ssid);
         g_prov_cb(g_ssid, g_pass);
     }
 }
@@ -60,34 +65,28 @@ static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 
     uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
     char buf[128] = {0};
-    uint16_t len  = OS_MBUF_PKTLEN(ctxt->om);
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
     if (len >= sizeof(buf)) len = sizeof(buf) - 1;
 
     uint16_t out_len = 0;
-    int rc = ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len);
-    if (rc != 0) {
+    if (ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len) != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
     buf[out_len] = '\0';
 
-    switch (uuid16) {
-    case 0xFF01:
+    if (uuid16 == 0xFF01) {
         strncpy(g_ssid, buf, sizeof(g_ssid) - 1);
         g_ssid[sizeof(g_ssid) - 1] = '\0';
         g_have_ssid = true;
         ESP_LOGI(TAG, "收到 SSID: %s", g_ssid);
         try_emit_provision();
-        break;
-
-    case 0xFF02:
+    } else if (uuid16 == 0xFF02) {
         strncpy(g_pass, buf, sizeof(g_pass) - 1);
         g_pass[sizeof(g_pass) - 1] = '\0';
         g_have_pass = true;
         ESP_LOGI(TAG, "收到密码 (len=%d)", (int)strlen(g_pass));
         try_emit_provision();
-        break;
-
-    default:
+    } else {
         return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
     }
 
@@ -125,7 +124,7 @@ static const struct ble_gatt_svc_def g_gatt_svcs[] = {
 };
 
 /* ============================================================
- *  广播 / GAP
+ *  广播
  * ============================================================ */
 static void start_advertising(void)
 {
@@ -135,9 +134,8 @@ static void start_advertising(void)
     fields.name_len = strlen(BLE_DEVICE_NAME);
     fields.name_is_complete = 1;
 
-    int rc = ble_gap_adv_set_fields(&fields);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "adv_set_fields: %d", rc);
+    if (ble_gap_adv_set_fields(&fields) != 0) {
+        ESP_LOGE(TAG, "adv_set_fields failed");
         return;
     }
 
@@ -145,16 +143,18 @@ static void start_advertising(void)
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
 
-    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                           &adv_params, gap_event_cb, NULL);   // ← 关键：传入回调
+    int rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
+                               &adv_params, gap_event_cb, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGE(TAG, "adv_start: %d", rc);
     } else {
-        ESP_LOGI(TAG, "BLE 广播已启动, 名称=%s", BLE_DEVICE_NAME);
+        ESP_LOGI(TAG, "BLE 广播已启动: %s", BLE_DEVICE_NAME);
     }
 }
 
-/* ---- 完整的 GAP 事件回调 ---- */
+/* ============================================================
+ *  GAP 事件
+ * ============================================================ */
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
@@ -166,7 +166,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             ESP_LOGI(TAG, "BLE 已连接, handle=%d", g_conn_handle);
             ble_gap_adv_stop();
         } else {
-            ESP_LOGW(TAG, "BLE 连接失败 status=%d", event->connect.status);
+            ESP_LOGW(TAG, "连接失败 status=%d", event->connect.status);
             start_advertising();
         }
         break;
@@ -182,12 +182,12 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         break;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
-        ESP_LOGI(TAG, "订阅变更: attr=%d notify=%d",
+        ESP_LOGI(TAG, "订阅: attr=%d notify=%d",
                  event->subscribe.attr_handle, event->subscribe.cur_notify);
         break;
 
     case BLE_GAP_EVENT_MTU:
-        ESP_LOGI(TAG, "MTU 更新: %d", event->mtu.value);
+        ESP_LOGI(TAG, "MTU: %d", event->mtu.value);
         break;
 
     default:
@@ -197,24 +197,23 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 }
 
 /* ============================================================
- *  NimBLE 同步 / 复位
+ *  NimBLE 回调
  * ============================================================ */
 static void on_sync(void)
 {
-    int rc = ble_hs_util_ensure_addr(0);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "ensure_addr: %d", rc);
+    if (ble_hs_util_ensure_addr(0) != 0) {
+        ESP_LOGE(TAG, "ensure_addr failed");
     }
     start_advertising();
 }
 
 static void on_reset(int reason)
 {
-    ESP_LOGW(TAG, "BLE host reset, reason=%d", reason);
+    ESP_LOGW(TAG, "BLE reset, reason=%d", reason);
 }
 
 /* ============================================================
- *  周期 notify 任务
+ *  周期通知
  * ============================================================ */
 static void notify_task(void *arg)
 {
@@ -224,28 +223,24 @@ static void notify_task(void *arg)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(BLE_NOTIFY_PERIOD_MS));
 
-        if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-            g_noti_val_handle == 0) {
+        if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || g_noti_val_handle == 0) {
             continue;
         }
 
         struct os_mbuf *om = ble_hs_mbuf_from_flat(msg, strlen(msg));
-        if (!om) {
-            ESP_LOGW(TAG, "mbuf 分配失败");
-            continue;
-        }
+        if (!om) continue;
 
         int rc = ble_gatts_notify_custom(g_conn_handle, g_noti_val_handle, om);
         if (rc == 0) {
-            ESP_LOGI(TAG, "notify 已发送: %s", msg);
+            ESP_LOGI(TAG, "notify: %s", msg);
         } else {
-            ESP_LOGW(TAG, "notify 失败: %d", rc);
+            ESP_LOGW(TAG, "notify failed: %d", rc);
         }
     }
 }
 
 /* ============================================================
- *  NimBLE host 任务
+ *  Host 任务
  * ============================================================ */
 static void host_task(void *param)
 {
@@ -260,9 +255,7 @@ static void host_task(void *param)
  * ============================================================ */
 esp_err_t ble_manager_init(ble_provision_cb_t cb)
 {
-    if (!cb) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    if (!cb) return ESP_ERR_INVALID_ARG;
     g_prov_cb = cb;
 
     esp_err_t err = nimble_port_init();
@@ -277,27 +270,17 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb)
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
-    int rc = ble_gatts_count_cfg(g_gatt_svcs);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "count_cfg: %d", rc);
-        return ESP_FAIL;
-    }
-    rc = ble_gatts_add_svcs(g_gatt_svcs);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "add_svcs: %d", rc);
-        return ESP_FAIL;
-    }
+    if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
+    if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
-
     nimble_port_freertos_init(host_task);
 
-    BaseType_t ok = xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL);
-    if (ok != pdPASS) {
-        ESP_LOGE(TAG, "创建 notify 任务失败");
+    if (xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "BLE 已初始化，设备名=%s", BLE_DEVICE_NAME);
+    ESP_LOGI(TAG, "BLE 初始化完成: %s", BLE_DEVICE_NAME);
     return ESP_OK;
 }
+/* ==== 文件结束 ==== */
