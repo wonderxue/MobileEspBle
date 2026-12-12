@@ -1,8 +1,15 @@
 {
   "ok": true,
-  "latest": "v1.0.4",
-  "updated_at": "2026-12-12T14:50:48.442411+00:00",
+  "latest": "v1.0.5",
+  "updated_at": "2026-12-12T15:06:02.635993+00:00",
   "versions": [
+    {
+      "version": "v1.0.5",
+      "date": "2026-12-12",
+      "url": "https://github.chenc.dev/https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.5/esp32s3_ble_ota.bin",
+      "prerelease": false,
+      "size": 1318384
+    },
     {
       "version": "v1.0.4",
       "date": "2026-12-12",
