@@ -61,7 +61,6 @@
                 <select id="verSel"><option value="">正在从 GitHub 拉取列表(较慢，请稍候)...</option></select>
                 
                 <label>固件下载链接 (可手动输入或粘贴)</label>
-                <!-- 增加 oninput 监听：只要输入框有内容，就点亮“确认升级”按钮 -->
                 <input type="text" id="url" placeholder="https://..." oninput="checkUrlInput()">
                 
                 <button id="checkBtn" onclick="checkUpdate()">检查最新</button>
@@ -96,24 +95,46 @@
             document.getElementById('page-' + tab).classList.add('active');
         }
 
-        var ws = new WebSocket('ws://' + location.host + '/ws');
+        // 带有自动重连的 WebSocket
+        var ws;
         var term = document.getElementById('terminal');
-        ws.onmessage = function(e) {
-            term.innerHTML += e.data;
-            term.scrollTop = term.scrollHeight;
-        };
-        ws.onclose = function() {
-            term.innerHTML += '<span style="color:red">[WebSocket 已断开]</span>\n';
-        };
+
+        function connectWebSocket() {
+            ws = new WebSocket('ws://' + location.host + '/ws');
+            
+            ws.onopen = function() {
+                console.log("WebSocket 已连接");
+                // 如果之前断开了，重连后加个提示
+                if(term.innerHTML.indexOf('断开') !== -1) {
+                    term.innerHTML += '<span style="color:#059669">[WebSocket 已重连]</span>\n';
+                }
+            };
+            
+            ws.onmessage = function(e) {
+                term.innerHTML += e.data;
+                term.scrollTop = term.scrollHeight;
+            };
+            
+            ws.onclose = function() {
+                term.innerHTML += '<span style="color:#dc2626">[WebSocket 已断开，正在重连...]</span>\n';
+                setTimeout(connectWebSocket, 2000); // 2 秒后重试
+            };
+            
+            ws.onerror = function() {
+                ws.close();
+            };
+        }
+
+        connectWebSocket();
+
         function sendCmd() {
             var input = document.getElementById('cmdInput');
-            if(ws.readyState === WebSocket.OPEN && input.value) {
+            if(ws && ws.readyState === WebSocket.OPEN && input.value) {
                 ws.send(input.value);
                 input.value = '';
             }
         }
 
-        // 解决 "vv1.0.4" 的显示问题
         fetch('/info').then(r => r.text()).then(t => {
             if(t.startsWith('esp32s3_ble_ota v')) {
                 t = t.replace('esp32s3_ble_ota v', 'esp32s3_ble_ota ');
@@ -149,13 +170,12 @@
             var v = this.value;
             if(!v) return;
             document.getElementById('url').value = v;
-            checkUrlInput(); // 触发按钮点亮
+            checkUrlInput();
             var m = document.getElementById('msg');
             m.textContent = '已选择版本';
             m.className = 'msg ok';
         };
 
-        // 监听输入框，只要不为空就点亮按钮
         function checkUrlInput() {
             var url = document.getElementById('url').value.trim();
             var btn = document.getElementById('upBtn');
@@ -174,7 +194,7 @@
             fetch('/check-update').then(r => r.json()).then(j => {
                 if(j.ok) {
                     document.getElementById('url').value = j.url;
-                    checkUrlInput(); // 触发按钮点亮
+                    checkUrlInput();
                     msg.textContent = '已获取最新链接';
                     msg.className = 'msg ok';
                 } else {

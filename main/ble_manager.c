@@ -29,7 +29,7 @@
 #include "esp_ota_service_source_ble.h"
 #include "esp_ota_service_target.h"
 #include "esp_ota_service_target_app.h"
-#include "esp_ota_service_checker.h" // <--- 修复了这里的星号
+#include "esp_ota_service_checker.h" // 已修复之前的 * 拼写错误
 #include "esp_ota_service_checker_app.h"
 
 static const char *TAG = "ble_mgr";
@@ -329,9 +329,9 @@ static void notify_task(void *arg)
         if (!om) continue;
 
         int rc = ble_gatts_notify_custom(g_conn_handle, g_noti_val_handle, om);
-        if (rc == 0) {
-            ESP_LOGI(TAG, "notify: %s", msg);
-        } else {
+        
+        // 删除了 ESP_LOGI 打印，防止每秒刷屏导致 WebSocket 断连
+        if (rc != 0) {
             ESP_LOGW(TAG, "notify failed: %d", rc);
         }
     }
