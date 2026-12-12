@@ -1,33 +1,40 @@
 {
   "ok": true,
-  "latest": "v1.0.3",
-  "updated_at": "2026-12-12T14:29:19.548077+00:00",
+  "latest": "v1.0.4",
+  "updated_at": "2026-12-12T14:50:48.442411+00:00",
   "versions": [
+    {
+      "version": "v1.0.4",
+      "date": "2026-12-12",
+      "url": "https://github.chenc.dev/https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.4/esp32s3_ble_ota.bin",
+      "prerelease": false,
+      "size": 1313888
+    },
     {
       "version": "v1.0.3",
       "date": "2026-12-12",
-      "url": "https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.3/esp32s3_ble_ota.bin",
+      "url": "https://github.chenc.dev/https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.3/esp32s3_ble_ota.bin",
       "prerelease": false,
       "size": 1313504
     },
     {
       "version": "v1.0.2",
       "date": "2026-12-12",
-      "url": "https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.2/esp32s3_ble_ota.bin",
+      "url": "https://github.chenc.dev/https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.2/esp32s3_ble_ota.bin",
       "prerelease": false,
       "size": 1304784
     },
     {
       "version": "v1.0.1",
       "date": "2026-12-12",
-      "url": "https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.1/esp32s3_ble_ota.bin",
+      "url": "https://github.chenc.dev/https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.1/esp32s3_ble_ota.bin",
       "prerelease": false,
       "size": 1304784
     },
     {
       "version": "v1.0.0",
       "date": "2026-12-12",
-      "url": "https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.0/esp32s3_ble_ota.bin",
+      "url": "https://github.chenc.dev/https://github.com/wonderxue/MobileEspBle/releases/download/v1.0.0/esp32s3_ble_ota.bin",
       "prerelease": false,
       "size": 1304784
     }
