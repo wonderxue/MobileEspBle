@@ -15,7 +15,7 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:release-v5.2
+      image: espressif/idf:release-v5.4
     env:
       # 让构建用当前仓库的 raw README 地址
       README_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
