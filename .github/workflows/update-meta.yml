@@ -1,9 +1,12 @@
 name: Update OTA Metadata
 
 on:
-  release:
-    types: [ published ]
-  workflow_dispatch:
+  # 监听 Build 工作流的完成，无论它是 push 还是 tag 触发的
+  workflow_run:
+    workflows: ["Build ESP32-S3 Firmware"]
+    types:
+      - completed
+  workflow_dispatch:   # 保留手动触发按钮作为备用
 
 permissions:
   contents: write
@@ -15,6 +18,8 @@ concurrency:
 jobs:
   update-meta:
     runs-on: ubuntu-latest
+    # 只有当 Build 成功结束时才运行
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,7 +49,7 @@ jobs:
 
           text = readme.read_text(encoding="utf-8")
 
-          # 迁移清理旧格式
+          # 清理旧格式遗留
           text = re.sub(re.escape(old) + r"\n*(?:\*\*最新固件：\*\*[^\n]*\n?)*", "", text)
           text = re.sub(r"\n{3,}", "\n\n", text)
 
@@ -119,8 +124,6 @@ jobs:
           with open('versions.json', 'w', encoding='utf-8') as f:
               json.dump(data, f, indent=2, ensure_ascii=False)
           print(f'生成 {len(versions)} 个版本')
-          for v in versions:
-              print(f"  {v['version']}  {v['date']}  {v['size']} bytes")
           PY
 
       - name: Commit & push
