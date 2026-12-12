@@ -1,0 +1,49 @@
+name: Build ESP32-S3 Firmware
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Set target & build
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Generate merged flash image
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          cd build
+          esptool.py --chip esp32s3 merge_bin -o merged-flash.bin \
+            --flash_mode dio --flash_size 4MB \
+            0x0 bootloader/bootloader.bin \
+            0x8000 partition_table/partition-table.bin \
+            0x20000 esp32s3_ble_ota.bin
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-ble-ota-firmware
+          path: |
+            build/esp32s3_ble_ota.bin
+            build/esp32s3_ble_ota.elf
+            build/merged-flash.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+          retention-days: 30
