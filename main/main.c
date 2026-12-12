@@ -21,7 +21,6 @@ static void on_provision(const char *ssid, const char *password)
     }
 }
 
-/* BLE 状态特征的数据来源 */
 static const ble_status_provider_t s_status_provider = {
     .is_wifi_connected = wifi_manager_is_connected,
     .get_ip            = wifi_manager_get_ip,
@@ -30,7 +29,7 @@ static const ble_status_provider_t s_status_provider = {
 void app_main(void)
 {
     ESP_LOGI(TAG, "===============================================");
-    ESP_LOGI(TAG, " ESP32-S3 BLE 配网 + WiFi OTA + 状态服务");
+    ESP_LOGI(TAG, " ESP32-S3 BLE 配网 + WiFi OTA + BLE OTA");
     ESP_LOGI(TAG, "===============================================");
 
     esp_err_t err = nvs_flash_init();
