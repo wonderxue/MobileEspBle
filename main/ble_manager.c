@@ -29,7 +29,7 @@
 #include "esp_ota_service_source_ble.h"
 #include "esp_ota_service_target.h"
 #include "esp_ota_service_target_app.h"
-#include "esp_ota_service_checker.h" // 已修复之前的 * 拼写错误
+#include "esp_ota_service_checker.h" 
 #include "esp_ota_service_checker_app.h"
 
 static const char *TAG = "ble_mgr";
@@ -330,7 +330,8 @@ static void notify_task(void *arg)
 
         int rc = ble_gatts_notify_custom(g_conn_handle, g_noti_val_handle, om);
         
-        // 删除了 ESP_LOGI 打印，防止每秒刷屏导致 WebSocket 断连
+        // 删除了这里的 ESP_LOGI(TAG, "notify: %s", msg); 
+        // 避免每秒刷屏把网页 WebSocket 挤爆，底层发到手机即可
         if (rc != 0) {
             ESP_LOGW(TAG, "notify failed: %d", rc);
         }
@@ -453,6 +454,7 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
     if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
     if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
+    // 确保 OTA 服务在 NimBLE 启动前注册
     ble_ota_init();
 
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);

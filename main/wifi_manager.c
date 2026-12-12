@@ -9,7 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
-#include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 #include "esp_log.h"
 #include "esp_err.h"
@@ -56,13 +56,24 @@ static bool               s_is_reconfiguring = false;
 static httpd_handle_t     s_http_server     = NULL;
 static char               s_ip_str[16]      = "0.0.0.0";
 
-/* ---- WebSocket 日志与历史缓存 ---- */
-#define LOG_HISTORY_SIZE 4096
-static char s_log_history[LOG_HISTORY_SIZE] = {0};
-static size_t s_log_history_len = 0;
-
-static QueueHandle_t s_log_queue = NULL;
+/* ---- WebSocket 日志缓冲 ---- */
+#define WS_BUF_SIZE 8192
+static char s_ws_buf[WS_BUF_SIZE] = {0};
+static size_t s_ws_buf_len = 0;
+static SemaphoreHandle_t s_ws_buf_mutex = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
+
+// 判断是否为重要日志（过滤掉底层库的频繁刷屏）
+static bool is_important_log(const char *log_str)
+{
+    // 错误和警告绝对发
+    if (strstr(log_str, "E (") || strstr(log_str, "W (")) return true;
+    // 自己的模块逻辑发
+    if (strstr(log_str, "wifi_mgr") || strstr(log_str, "ble_mgr") || strstr(log_str, "app")) return true;
+    
+    // 其他（如 NimBLE, wifi 底层协议栈等）发到串口就行，不发给网页
+    return false;
+}
 
 static int log_vprintf(const char *fmt, va_list ap)
 {
@@ -72,54 +83,71 @@ static int log_vprintf(const char *fmt, va_list ap)
     int len = vsnprintf(buf, sizeof(buf), fmt, ap_copy);
     va_end(ap_copy);
 
+    // 保证所有日志都输出到串口
     if (s_old_vprintf) s_old_vprintf(fmt, ap);
 
-    if (len > 0) {
-        // 存入历史环形缓冲区
-        if (s_log_history_len + len >= LOG_HISTORY_SIZE) {
-            // 满了就丢弃前半部分，保留最新的
-            size_t keep = LOG_HISTORY_SIZE / 2;
-            memmove(s_log_history, s_log_history + (s_log_history_len - keep), keep);
-            s_log_history_len = keep;
-        }
-        memcpy(s_log_history + s_log_history_len, buf, len);
-        s_log_history_len += len;
-        s_log_history[s_log_history_len] = '\0';
-
-        // 推送到实时队列
-        if (s_log_queue) {
-            char *copy = strdup(buf);
-            if (copy) {
-                if (xQueueSend(s_log_queue, &copy, 0) != pdPASS) free(copy);
+    // 只有重要日志才存入 WiFi 缓冲区
+    if (len > 0 && is_important_log(buf) && s_ws_buf_mutex) {
+        if (xSemaphoreTake(s_ws_buf_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            if (s_ws_buf_len + len >= WS_BUF_SIZE) {
+                // 缓冲区满了，丢弃旧的一半，保留最新的
+                size_t keep = WS_BUF_SIZE / 2;
+                memmove(s_ws_buf, s_ws_buf + (s_ws_buf_len - keep), keep);
+                s_ws_buf_len = keep;
             }
+            memcpy(s_ws_buf + s_ws_buf_len, buf, len);
+            s_ws_buf_len += len;
+            s_ws_buf[s_ws_buf_len] = '\0';
+            xSemaphoreGive(s_ws_buf_mutex);
         }
     }
     return len;
 }
 
+// 每 1 秒打包发送一次日志
 static void ws_log_task(void *arg)
 {
-    char *log_str = NULL;
     while (1) {
-        if (xQueueReceive(s_log_queue, &log_str, portMAX_DELAY) == pdPASS) {
-            if (s_http_server) {
-                size_t max_clients = 5;
-                int client_fds[5];
-                size_t clients_num = max_clients;
-                if (httpd_get_client_list(s_http_server, &clients_num, client_fds) == ESP_OK) {
-                    for (int i = 0; i < clients_num; i++) {
-                        if (httpd_ws_get_fd_info(s_http_server, client_fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
-                            httpd_ws_frame_t ws_pkt;
-                            memset(&ws_pkt, 0, sizeof(ws_pkt));
-                            ws_pkt.payload = (uint8_t*)log_str;
-                            ws_pkt.len = strlen(log_str);
-                            ws_pkt.type = HTTPD_WS_TYPE_TEXT;
-                            httpd_ws_send_frame_async(s_http_server, client_fds[i], &ws_pkt);
-                        }
-                    }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        
+        if (!s_http_server || s_ws_buf_len == 0) continue;
+
+        size_t max_clients = 5;
+        int client_fds[5];
+        size_t clients_num = max_clients;
+        
+        if (httpd_get_client_list(s_http_server, &clients_num, client_fds) == ESP_OK) {
+            bool has_ws = false;
+            for (int i = 0; i < clients_num; i++) {
+                if (httpd_ws_get_fd_info(s_http_server, client_fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
+                    has_ws = true; break;
                 }
             }
-            free(log_str);
+            
+            if (has_ws && xSemaphoreTake(s_ws_buf_mutex, portMAX_DELAY) == pdTRUE) {
+                if (s_ws_buf_len > 0) {
+                    // 拷贝一份数据异步发送，防止发送过程中被 log_vprintf 篡改
+                    char *send_buf = strdup(s_ws_buf);
+                    if (send_buf) {
+                        httpd_ws_frame_t ws_pkt = {
+                            .type = HTTPD_WS_TYPE_TEXT,
+                            .payload = (uint8_t*)send_buf,
+                            .len = strlen(send_buf)
+                        };
+                        for (int i = 0; i < clients_num; i++) {
+                            if (httpd_ws_get_fd_info(s_http_server, client_fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
+                                httpd_ws_send_frame_async(s_http_server, client_fds[i], &ws_pkt);
+                            }
+                        }
+                        free(send_buf);
+                        
+                        // 发送完毕，清空缓冲区
+                        s_ws_buf_len = 0;
+                        s_ws_buf[0] = '\0';
+                    }
+                }
+                xSemaphoreGive(s_ws_buf_mutex);
+            }
         }
     }
 }
@@ -135,20 +163,22 @@ static esp_err_t ws_handler(httpd_req_t *req)
     if (ret != ESP_OK) return ret;
 
     if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
-        // 网页刚连上时发来的请求，发送历史日志
         if (strcmp((char*)ws_pkt.payload, "__GET_HISTORY__") == 0) {
-            if (s_log_history_len > 0) {
-                httpd_ws_frame_t frame;
-                memset(&frame, 0, sizeof(frame));
-                frame.payload = (uint8_t*)s_log_history;
-                frame.len = s_log_history_len;
-                frame.type = HTTPD_WS_TYPE_TEXT;
+            // 网页刚连上，立刻把积压的历史日志发过去
+            if (s_ws_buf_len > 0 && xSemaphoreTake(s_ws_buf_mutex, portMAX_DELAY) == pdTRUE) {
+                httpd_ws_frame_t frame = {
+                    .type = HTTPD_WS_TYPE_TEXT,
+                    .payload = (uint8_t*)s_ws_buf,
+                    .len = s_ws_buf_len
+                };
                 httpd_ws_send_frame(req, &frame);
+                s_ws_buf_len = 0;
+                s_ws_buf[0] = '\0';
+                xSemaphoreGive(s_ws_buf_mutex);
             }
             return ESP_OK;
         }
-        
-        ESP_LOGI(TAG, "收到网页消息: %s", ws_pkt.payload);
+        // 网页发来的手动指令直接回显
         httpd_ws_send_frame(req, &ws_pkt);
     }
     return ESP_OK;
@@ -185,51 +215,60 @@ static bool nvs_load_credentials(char *ssid, size_t ssid_len, char *pass, size_t
 }
 
 /* ============================================================
- *  HTTP 拉取与日志打印
+ *  HTTP 拉取（自动处理重定向）
  * ============================================================ */
+typedef struct {
+    char *buf;
+    size_t buf_len;
+    int total_read;
+} http_resp_buf_t;
+
+static esp_err_t http_event_handler(esp_http_client_event_t *evt)
+{
+    http_resp_buf_t *resp = (http_resp_buf_t *)evt->user_data;
+    switch(evt->event_id) {
+        case HTTP_EVENT_ON_DATA:
+            if (resp->total_read + evt->data_len < resp->buf_len - 1) {
+                memcpy(resp->buf + resp->total_read, evt->data, evt->data_len);
+                resp->total_read += evt->data_len;
+                resp->buf[resp->total_read] = '\0';
+            }
+            break;
+        default:
+            break;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t http_get_text(const char *url, char *buf, size_t buf_len, int *out_len)
 {
     ESP_LOGI(TAG, ">>> 正在请求 URL: %s", url);
+    buf[0] = '\0';
+    http_resp_buf_t resp = { .buf = buf, .buf_len = buf_len, .total_read = 0 };
     
     esp_http_client_config_t cfg = { 
         .url = url, 
         .crt_bundle_attach = esp_crt_bundle_attach, 
         .timeout_ms = 15000, 
-        .disable_auto_redirect = false 
+        .disable_auto_redirect = false,
+        .event_handler = http_event_handler,
+        .user_data = &resp
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return ESP_FAIL;
 
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) { 
-        ESP_LOGE(TAG, ">>> 连接失败: %s", esp_err_to_name(err));
-        esp_http_client_cleanup(client); 
-        return err; 
-    }
-
-    int content_length = esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
-    ESP_LOGI(TAG, ">>> HTTP 状态码: %d, 长度: %d", status, content_length);
-
-    int total = 0;
-    while (total < (int)buf_len - 1) {
-        int r = esp_http_client_read(client, buf + total, buf_len - 1 - total);
-        if (r <= 0) break;
-        total += r;
-    }
-    buf[total] = '\0';
-    if (out_len) *out_len = total;
-    
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
-    
-    if (total > 0) {
-        ESP_LOGI(TAG, ">>> 下载成功，前 300 字节内容如下:\n%.300s\n...", buf);
-        return ESP_OK;
+    esp_err_t err = esp_http_client_perform(client);
+    if (err == ESP_OK) {
+        int status = esp_http_client_get_status_code(client);
+        ESP_LOGI(TAG, ">>> 获取成功 (状态码 %d)，前 300 字节:\n%.300s\n...", status, buf);
     } else {
-        ESP_LOGE(TAG, ">>> 下载失败，未读取到内容");
-        return ESP_FAIL;
+        ESP_LOGE(TAG, ">>> 请求失败: %s", esp_err_to_name(err));
     }
+    
+    esp_http_client_cleanup(client);
+    if (out_len) *out_len = resp.total_read;
+    
+    return (resp.total_read > 0) ? ESP_OK : ESP_FAIL;
 }
 
 static bool extract_fw_url(const char *readme, char *out, size_t out_len)
@@ -246,7 +285,6 @@ static bool extract_fw_url(const char *readme, char *out, size_t out_len)
         }
     }
     
-    // 兜底：直接盲搜
     const char *q = readme;
     while ((q = strstr(q, "https://")) != NULL) {
         size_t n = 0;
@@ -545,9 +583,9 @@ esp_err_t wifi_manager_init(void)
         if (!s_wifi_event_group) return ESP_ERR_NO_MEM;
     }
 
-    if (!s_log_queue) {
-        s_log_queue = xQueueCreate(32, sizeof(char *));
-        if (s_log_queue) {
+    if (!s_ws_buf_mutex) {
+        s_ws_buf_mutex = xSemaphoreCreateMutex();
+        if (s_ws_buf_mutex) {
             s_old_vprintf = esp_log_set_vprintf(log_vprintf);
             xTaskCreate(ws_log_task, "ws_log", 8192, NULL, 5, NULL);
         }
