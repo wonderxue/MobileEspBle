@@ -332,14 +332,6 @@ static void notify_task(void *arg)
     }
 }
 
-static void host_task(void *param)
-{
-    (void)param;
-    ESP_LOGI(TAG, "NimBLE host 任务启动");
-    nimble_port_run();
-    nimble_port_freertos_deinit();
-}
-
 static void ble_ota_event_handler(const adf_event_t *event, void *ctx)
 {
     (void)ctx;
@@ -433,23 +425,21 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
         }
     }
 
-    // 1. 【关键修复】不再手动调用 nimble_port_init()，交给 OTA 服务自己初始化，防止重复初始化导致死机
     ble_hs_cfg.sync_cb  = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
 
-    ble_ota_init(); 
-
-    // 2. 接着注册我们自定义的服务
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
     if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
     if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
+    // 启动 OTA 服务，它会自动接管 NimBLE 任务启动
+    ble_ota_init();
+
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
-    
-    // 3. 最后启动 NimBLE 任务
-    nimble_port_freertos_init(host_task);
+
+    // 【关键修复】：绝对不能再调用 nimble_port_freertos_init()，否则会触发 abort。
 
     if (xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
