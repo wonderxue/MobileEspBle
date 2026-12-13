@@ -433,13 +433,11 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
         }
     }
 
-    // 【关键修复】必须严格按此顺序：先初始化 NimBLE，再配置、注册，最后启动
-    esp_err_t err = nimble_port_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "nimble_port_init: %s", esp_err_to_name(err));
-        return err;
-    }
+    // 1. 【关键修复】不再手动调用 nimble_port_init()！
+    // 直接调用 ble_ota_init()，让它内部去初始化 NimBLE 并注册 OTA 服务。
+    ble_ota_init();
 
+    // 2. 等 OTA 内部初始化完 NimBLE 后，我们再注册自定义的 GATT 服务。
     ble_hs_cfg.sync_cb  = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
 
@@ -449,12 +447,9 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
     if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
     if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
-    // 此时底层已就绪，OTA 服务可安全挂载
-    ble_ota_init();
-
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
 
-    // 最后启动 Host 任务
+    // 3. 最后启动 NimBLE 的 Host 任务。
     nimble_port_freertos_init(host_task);
 
     if (xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL) != pdPASS) {
