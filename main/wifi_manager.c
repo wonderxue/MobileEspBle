@@ -61,6 +61,7 @@ static size_t s_ws_buf_len = 0;
 static SemaphoreHandle_t s_ws_buf_mutex = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
 
+// 避免在任务栈里分配过大变量，放到静态区或者 PSRAM 中
 static char s_readme_buf[8192];
 static char s_versions_buf[16384];
 
@@ -496,8 +497,7 @@ esp_err_t wifi_manager_start_http_ota(void)
     cfg.lru_purge_enable  = true;
     cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 30;
-    // 修复：ESP-IDF 默认 LWIP 最大允许 7 个 socket，之前设成 10 导致严重崩溃
-    cfg.max_open_sockets  = 7; 
+    cfg.max_open_sockets  = 10; // 解锁 LWIP 后这里可以放心开 10
 
     if (httpd_start(&s_http_server, &cfg) != ESP_OK) { s_http_server = NULL; return ESP_FAIL; }
 
