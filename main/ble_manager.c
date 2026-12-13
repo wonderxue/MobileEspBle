@@ -23,7 +23,6 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
-/* -------- esp_service / esp_ota_service -------- */
 #include "esp_service.h"
 #include "esp_ota_service.h"
 #include "esp_ota_service_source.h"
@@ -38,22 +37,18 @@ static const char *TAG = "ble_mgr";
 #define BLE_DEVICE_NAME      "ESP32S3_OTA"
 #define BLE_NOTIFY_PERIOD_MS 1000
 
-/* ---- 配网服务 ---- */
 static const ble_uuid16_t g_svc_uuid  = BLE_UUID16_INIT(0xFF00);
 static const ble_uuid16_t g_ssid_uuid = BLE_UUID16_INIT(0xFF01);
 static const ble_uuid16_t g_pass_uuid = BLE_UUID16_INIT(0xFF02);
 static const ble_uuid16_t g_noti_uuid = BLE_UUID16_INIT(0xFF03);
 
-/* ---- 状态服务 ---- */
 static const ble_uuid16_t g_status_svc_uuid  = BLE_UUID16_INIT(0xFF10);
 static const ble_uuid16_t g_status_conn_uuid = BLE_UUID16_INIT(0xFF11);
 static const ble_uuid16_t g_status_ip_uuid   = BLE_UUID16_INIT(0xFF12);
 
-/* ---- 切换分区服务 ---- */
 static const ble_uuid16_t g_switch_svc_uuid = BLE_UUID16_INIT(0xFF20);
 static const ble_uuid16_t g_switch_chr_uuid = BLE_UUID16_INIT(0xFF21);
 
-/* ---- 状态 ---- */
 static uint16_t g_noti_val_handle = 0;
 static uint16_t g_conn_handle     = BLE_HS_CONN_HANDLE_NONE;
 
@@ -380,7 +375,6 @@ static void ble_ota_init(void)
     esp_service_event_subscribe((esp_service_t *)svc, &sub);
 
     esp_ota_service_source_t *ble_src = NULL;
-    // 如果底层 NimBLE 未就绪，这里会返回 ESP_ERR_INVALID_STATE
     err = esp_ota_service_source_ble_create(NULL, &ble_src);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "source_ble_create 失败: %s", esp_err_to_name(err));
@@ -439,31 +433,22 @@ esp_err_t ble_manager_init(ble_provision_cb_t cb,
         }
     }
 
-    // 【修复】检查堆内存
-    ESP_LOGI(TAG, "当前可用内部 RAM: %u 字节", (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 20 * 1024) {
-        ESP_LOGE(TAG, "内存不足（<20KB），可能导致 BLE 初始化失败！");
-    }
-
-    esp_err_t err = nimble_port_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "nimble_port_init 失败: %s", esp_err_to_name(err));
-        return err;
-    }
-
+    // 1. 【关键修复】不再手动调用 nimble_port_init()，交给 OTA 服务自己初始化，防止重复初始化导致死机
     ble_hs_cfg.sync_cb  = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
 
+    ble_ota_init(); 
+
+    // 2. 接着注册我们自定义的服务
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
     if (ble_gatts_count_cfg(g_gatt_svcs) != 0) return ESP_FAIL;
     if (ble_gatts_add_svcs(g_gatt_svcs) != 0) return ESP_FAIL;
 
-    ble_ota_init();
-
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
     
+    // 3. 最后启动 NimBLE 任务
     nimble_port_freertos_init(host_task);
 
     if (xTaskCreate(notify_task, "ble_notify", 4096, NULL, 5, NULL) != pdPASS) {

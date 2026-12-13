@@ -61,7 +61,6 @@ static size_t s_ws_buf_len = 0;
 static SemaphoreHandle_t s_ws_buf_mutex = NULL;
 static vprintf_like_t s_old_vprintf = NULL;
 
-// 用于检查更新和版本的静态缓冲区，避免反复 malloc 造成内存碎片或爆栈
 static char s_readme_buf[8192];
 static char s_versions_buf[16384];
 
@@ -312,7 +311,6 @@ static esp_err_t check_update_get_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
-    // 加大栈空间到 10240
     xTaskCreate(check_update_task, "check_fw", 10240, copy, 5, NULL);
     return ESP_OK;
 }
@@ -342,7 +340,6 @@ static esp_err_t versions_get_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
-    // 加大栈空间到 10240
     xTaskCreate(versions_task, "versions", 10240, copy, 5, NULL);
     return ESP_OK;
 }
@@ -425,7 +422,6 @@ static esp_err_t ota_from_url_post_handler(httpd_req_t *req)
 {
     httpd_req_t *copy = NULL;
     if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) { httpd_resp_send_500(req); return ESP_FAIL; }
-    // 加大 OTA 任务的栈空间到 12288，防止 TLS 下载爆栈
     xTaskCreate(ota_from_url_task, "ota_url", 12288, copy, 5, NULL);
     return ESP_OK;
 }
@@ -500,7 +496,8 @@ esp_err_t wifi_manager_start_http_ota(void)
     cfg.lru_purge_enable  = true;
     cfg.recv_wait_timeout = 30;
     cfg.send_wait_timeout = 30;
-    cfg.max_open_sockets  = 10; 
+    // 修复：ESP-IDF 默认 LWIP 最大允许 7 个 socket，之前设成 10 导致严重崩溃
+    cfg.max_open_sockets  = 7; 
 
     if (httpd_start(&s_http_server, &cfg) != ESP_OK) { s_http_server = NULL; return ESP_FAIL; }
 
@@ -562,7 +559,6 @@ esp_err_t wifi_manager_init(void)
         s_ws_buf_mutex = xSemaphoreCreateMutex();
         if (s_ws_buf_mutex) {
             s_old_vprintf = esp_log_set_vprintf(log_vprintf);
-            // 加大 WebSocket 发送任务的栈
             xTaskCreate(ws_log_task, "ws_log", 10240, NULL, 5, NULL);
         }
     }

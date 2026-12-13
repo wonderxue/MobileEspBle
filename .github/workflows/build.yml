@@ -29,9 +29,8 @@ jobs:
     container:
       image: espressif/idf:release-v5.4
     env:
-      # 这里加入了 github.chenc.dev 加速代理，解决国内设备拉取 README 和 JSON 慢的问题
-      README_URL: https://github.chenc.dev/https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
-      VERSIONS_URL: https://github.chenc.dev/https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/versions.json
+      README_URL: https://ghproxy.net/https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/README.md
+      VERSIONS_URL: https://ghproxy.net/https://raw.githubusercontent.com/${{ github.repository }}/${{ github.event.repository.default_branch }}/versions.json
 
     steps:
       - name: Checkout
@@ -45,51 +44,9 @@ jobs:
         shell: bash
         run: git config --global --add safe.directory '*'
 
-      - name: Inject URLs into sdkconfig.defaults
-        shell: bash
-        run: |
-          for pair in "README_URL:${README_URL}" "VERSIONS_URL:${VERSIONS_URL}"; do
-            key="${pair%%:*}"; val="${pair#*:}"
-            if grep -q "^CONFIG_${key}=" sdkconfig.defaults; then
-              sed -i "s|^CONFIG_${key}=.*|CONFIG_${key}=\"${val}\"|" sdkconfig.defaults
-            else
-              echo "CONFIG_${key}=\"${val}\"" >> sdkconfig.defaults
-            fi
-          done
-          grep -E '^CONFIG_(README|VERSIONS)_URL' sdkconfig.defaults
-
-      - name: Set target
-        shell: bash
-        run: |
-          . $IDF_PATH/export.sh
-          idf.py set-target esp32s3
-
-      - name: Build
-        shell: bash
-        run: |
-          . $IDF_PATH/export.sh
-          idf.py build
-
-      - name: Merge flash image
-        shell: bash
-        run: |
-          . $IDF_PATH/export.sh
-          idf.py merge-bin -o merged-flash.bin
-          ls -la build/esp32s3_ble_ota.bin build/merged-flash.bin
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: esp32s3-ble-ota-firmware
-          path: |
-            build/esp32s3_ble_ota.bin
-            build/esp32s3_ble_ota.elf
-            build/merged-flash.bin
-            build/bootloader/bootloader.bin
-            build/partition_table/partition-table.bin
-          retention-days: 30
-          if-no-files-found: error
-
+      # ==========================================
+      # 将计算版本的步骤移到编译之前！
+      # ==========================================
       - name: Compute release tag
         id: tag
         if: |
@@ -122,6 +79,61 @@ jobs:
             echo "上一个 tag: ${LATEST:-（无）}  →  新 tag: $NAME"
           fi
           echo "name=$NAME" >> $GITHUB_OUTPUT
+
+      - name: Inject URLs into sdkconfig.defaults
+        shell: bash
+        run: |
+          for pair in "README_URL:${README_URL}" "VERSIONS_URL:${VERSIONS_URL}"; do
+            key="${pair%%:*}"; val="${pair#*:}"
+            if grep -q "^CONFIG_${key}=" sdkconfig.defaults; then
+              sed -i "s|^CONFIG_${key}=.*|CONFIG_${key}=\"${val}\"|" sdkconfig.defaults
+            else
+              echo "CONFIG_${key}=\"${val}\"" >> sdkconfig.defaults
+            fi
+          done
+          grep -E '^CONFIG_(README|VERSIONS)_URL' sdkconfig.defaults
+
+      - name: Set target
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py set-target esp32s3
+
+      # ==========================================
+      # 编译时强行注入刚才算好的版本号！
+      # ==========================================
+      - name: Build
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.tag.outputs.name }}
+        run: |
+          . $IDF_PATH/export.sh
+          if [ -n "$APP_VERSION" ]; then
+            echo "Injecting PROJECT_VER=$APP_VERSION to CMake"
+            idf.py -DPROJECT_VER="$APP_VERSION" build
+          else
+            idf.py build
+          fi
+
+      - name: Merge flash image
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py merge-bin -o merged-flash.bin
+          ls -la build/esp32s3_ble_ota.bin build/merged-flash.bin
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-ble-ota-firmware
+          path: |
+            build/esp32s3_ble_ota.bin
+            build/esp32s3_ble_ota.elf
+            build/merged-flash.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Publish Release
         if: steps.tag.outputs.name != ''
