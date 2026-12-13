@@ -48,8 +48,11 @@ void app_main(void)
         }
     }
 
-    ESP_ERROR_CHECK(wifi_manager_init());
+    // 【关键修复】先启动 BLE，避免被 WiFi 抢占资源导致 259 错误
     ESP_ERROR_CHECK(ble_manager_init(on_provision, &s_status_provider));
+    
+    // 再启动 WiFi
+    ESP_ERROR_CHECK(wifi_manager_init());
 
     ESP_LOGI(TAG, "系统就绪");
 }
